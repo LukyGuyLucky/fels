@@ -2322,3 +2322,18 @@ test "diagnostics: an #interrupt function takes the cpu's frame and code, and co
     try expectFirstError(a, frame ++ "#interrupt\nh :: fn(f: *const F, code: u32) {}\nmain :: fn() -> i32 { return 0; }", &.{"an `#interrupt` function takes the frame the cpu pushes"});
     try expectFirstError(a, frame ++ "#interrupt\nh :: fn(f: *const F) -> i32 { return 0; }\nmain :: fn() -> i32 { return 0; }", &.{"returning nothing"});
 }
+
+test "diagnostics: `:=` of an aggregate literal with no expected type is reported" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectFirstError(a,
+        "main :: fn() -> i32 { arr := .{1, 2, 3}; return 0; }",
+        &.{"cannot infer the type of"});
+    try expectFirstError(a,
+        "main :: fn() -> i32 { p := .{ .x = 1, .y = 2 }; return 0; }",
+        &.{"cannot infer the type of"});
+    try expectFirstError(a,
+        "main :: fn() -> i32 { buf := .{}; return 0; }",
+        &.{"cannot infer the type of"});
+}

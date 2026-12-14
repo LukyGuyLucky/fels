@@ -3423,6 +3423,17 @@ const Checker = struct {
             },
             .local_infer => |local| {
                 var local_ty = try self.inferExpr(local.value);
+                // `x := .{...}` has no type to infer: an aggregate literal needs an
+                // expected type, and `:=` supplies none. Report it here rather than
+                // let an `unknown` leak into IR (where it lowers to `ptr` and the
+                // backend ICEs on the first real use).
+                if (local_ty == .unknown) switch (local.value.kind) {
+                    .compound_literal, .struct_literal => {
+                        self.emitError(local.value.span, "cannot infer the type of `.{{...}}`; write the type: `{s}: <type> = .{{...}}`", .{local.name});
+                        local_ty = .error_ty;
+                    },
+                    else => {},
+                };
                 // `x := 5;` has the type its uses ask for (`inferLiteralLocals`), an `i32` when
                 // none does, and IR stores it at that type. Left an untyped literal, `x` was
                 // accepted for any integer type and stored into it at the wrong width.
@@ -4210,7 +4221,15 @@ const Checker = struct {
                     const saved = self.negated_int_lit;
                     defer self.negated_int_lit = saved;
                     self.negated_int_lit = unary.expr.id;
-                    break :blk try self.inferExpr(unary.expr.*);
+                    const inner = try self.inferExpr(unary.expr.*);
+                    if (inner == .unknown) break :blk .unknown;
+                    // `-128i8` is `-` applied to `128i8`, an integer. A struct,
+                    // a bool, a pointer, a slice: none of them negate.
+                    if (!(inner.isNumeric() or inner == .int_lit or inner == .float_lit)) {
+                        self.emitError(expr.span, "`-` requires a numeric operand, found `{s}`", .{self.formatTy(inner)});
+                        return error.SemanticFailed;
+                    }
+                    break :blk inner;
                 },
                 .not => blk: {
                     const inner = try self.inferExpr(unary.expr.*);

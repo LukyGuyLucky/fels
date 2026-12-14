@@ -22,3 +22,10 @@ examples/kernel/kernel.bin*
 # Benchmark builds (bench/run.py)
 bench/out/
 *.pdb
+
+# Manual repros
+scratch/
+
+# Build caches inside examples
+.fels-cache/
+test_out.txt
