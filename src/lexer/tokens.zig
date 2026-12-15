@@ -413,7 +413,7 @@ pub const Lexer = struct {
         return i - self.index;
     }
 
-    fn string(self: *Lexer, start: usize) Token {
+   fn string(self: *Lexer, start: usize) Token {
         while (self.index < self.source.len) {
             const ch = self.advance();
             if (ch == '\\' and self.index < self.source.len) {
@@ -421,9 +421,47 @@ pub const Lexer = struct {
                 continue;
             }
             if (ch == '"') return token(.string_lit, start, self.index);
+            if (ch == '{') {
+                if (self.index < self.source.len and self.source[self.index] == '{') {
+                    self.index += 1; // `{{` is a brace in the text
+                    continue;
+                }
+                const after_brace = self.index;
+                if (!self.skipInterpolation()) {
+                    // No closing `}`: the `{` was text after all.
+                    self.index = after_brace;
+                }
+            }
         }
-
         return token(.invalid, start, self.index);
+    }
+
+    /// Skip the `{expr}` whose `{` is already consumed. False if it never closes.
+    fn skipInterpolation(self: *Lexer) bool {
+        var depth: usize = 1;
+        var in_str = false;
+        while (self.index < self.source.len) {
+            const ch = self.advance();
+            if (ch == '\n') return false; // an interpolation stays on its line
+            if (in_str) {
+                if (ch == '\\' and self.index < self.source.len) {
+                    self.index += 1;
+                    continue;
+                }
+                if (ch == '"') in_str = false;
+                continue;
+            }
+            switch (ch) {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if (depth == 0) return true;
+                },
+                else => {},
+            }
+        }
+        return false;
     }
 
     /// `r"…"`, the opening `r"` consumed: to the next `"`, on the same line. A backslash is a

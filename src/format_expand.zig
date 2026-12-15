@@ -104,8 +104,19 @@ pub fn split(a: std.mem.Allocator, raw: []const u8, base: usize) error{OutOfMemo
         var j = i + 1;
         var colon: ?usize = null;
         var nest: usize = 0; // (), [] and {} inside the expression
+        var in_str = false; // inside a `"..."` of the expression, written `\"...\"` here
         while (j < inner.len) : (j += 1) {
-            switch (inner[j]) {
+            const ch = inner[j];
+            if (in_str) {
+                if (ch == '"') in_str = false;
+                continue;
+            }
+            if (ch == '\\' and j + 1 < inner.len) {
+                j += 1; // outside a string a backslash is not expected; skip it whole
+                continue;
+            }
+            switch (ch) {
+                '"' => in_str = true,
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
@@ -145,6 +156,9 @@ pub fn split(a: std.mem.Allocator, raw: []const u8, base: usize) error{OutOfMemo
     if (text.items.len != 0) try pieces.append(a, .{ .text = try text.toOwnedSlice(a) });
     return .{ .pieces = try pieces.toOwnedSlice(a) };
 }
+
+
+
 
 /// What is wrong with a spec, or null. The spec is `[[fill]align][0][width][.precision][kind]`.
 pub fn specProblem(spec: []const u8) ?[]const u8 {
@@ -440,7 +454,7 @@ const Rewriter = struct {
                 const parsed = parser.parseEmbedded(r.a, r.file, text_source, ph.start, ph.end, next_id + 1, if (verbatim) r.local_consts else &.{}) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
-                        r.report("this is not a value the format can print: the braces hold one expression, and no string literal (a brace in the text is `{{`)", at);
+                        r.report("this is not a value the format can print: the braces hold one expression (a brace in the text is `{{`)", at);
                         return null;
                     },
                 };
@@ -559,4 +573,62 @@ test "specs" {
     try std.testing.expect(specProblem("q") != null);
     try std.testing.expect(specProblem(".") != null);
     try std.testing.expect(specProblem("x8") != null);
+}
+
+
+
+
+test "placeholder holding a string literal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw = "\"x:{\"ab\" == \"abc\"}\"";
+    const sp = try split(arena.allocator(), raw, 0);
+    const pieces = switch (sp) {
+        .pieces => |p| p,
+        .problem => |pr| {
+            std.debug.print("unexpected problem at {d}: {s}\n", .{ pr.at, pr.msg });
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 2), pieces.len);
+    try std.testing.expectEqualStrings("x:", pieces[0].text);
+    const ph = pieces[1].value;
+    try std.testing.expectEqualStrings("\"ab\" == \"abc\"", raw[ph.start..ph.end]);
+    try std.testing.expectEqualStrings("", ph.spec);
+}
+
+test "colon inside a placeholder string is not a spec separator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw = "\"{\"a:b\"}\"";
+    const sp = try split(arena.allocator(), raw, 0);
+    const pieces = switch (sp) {
+        .pieces => |p| p,
+        .problem => |pr| {
+            std.debug.print("unexpected problem at {d}: {s}\n", .{ pr.at, pr.msg });
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 1), pieces.len);
+    const ph = pieces[0].value;
+    try std.testing.expectEqualStrings("\"a:b\"", raw[ph.start..ph.end]);
+    try std.testing.expectEqualStrings("", ph.spec);
+}
+
+test "brace inside a placeholder string does not close the placeholder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw = "\"{\"}\"}\"";
+    const sp = try split(arena.allocator(), raw, 0);
+    const pieces = switch (sp) {
+        .pieces => |p| p,
+        .problem => |pr| {
+            std.debug.print("unexpected problem at {d}: {s}\n", .{ pr.at, pr.msg });
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 1), pieces.len);
+    const ph = pieces[0].value;
+    try std.testing.expectEqualStrings("\"}\"", raw[ph.start..ph.end]);
+    try std.testing.expectEqualStrings("", ph.spec);
 }
