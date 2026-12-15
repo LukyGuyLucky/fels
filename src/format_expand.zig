@@ -331,6 +331,7 @@ const Rewriter = struct {
             },
             .comptime_run => |b| try r.block(b),
             .zone_block => |z| try r.block(z.body),
+            .unsafe_block => |b| try r.block(b),
             .defer_stmt => |d| try r.block(d.body),
             .match_stmt => |m| {
                 try r.expr(&m.subject);

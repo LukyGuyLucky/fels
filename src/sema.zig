@@ -2450,7 +2450,13 @@ const Checker = struct {
             self.env.format_literals.put(self.allocator, expr.id, {}) catch {};
             return;
         }
-        self.emitError(expr.span, "internal compiler error: this format was not read before the type check; please report it", .{});
+        // The tolerant pass should have noted it, and the pipeline rewritten it to code.
+        // One left over means one of those two steps missed the statement kind holding it.
+        if (self.env.format_literals.contains(expr.id)) {
+            self.emitError(expr.span, "internal compiler error: this format was noted but not rewritten (the rewriter misses the statement kind that holds it); please report it", .{});
+        } else {
+            self.emitError(expr.span, "internal compiler error: this format was never noted (the tolerant pass misses the statement kind that holds it, or an earlier error stopped it); please report it", .{});
+        }
         return error.SemanticFailed;
     }
 

@@ -927,7 +927,7 @@ put_bare :: fn(f: *Formatter, d: *const u8, id: usize, ti: TypeInfo, sp: Spec, n
             addr := unsafe *(d as *const usize);
             f.text("0x");
             hex: Spec = sp;
-            hex.kind = 120;
+            if hex.kind != 88 { hex.kind = 120; }
             hex.width = 0;
             put_int(f, false, addr as u64, hex);
         }
