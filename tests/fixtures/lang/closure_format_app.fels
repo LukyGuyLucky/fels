@@ -1,0 +1,19 @@
+// A format literal inside a closure spawned on another thread. `{i}` names the
+// for-loop variable of the round the closure was made in, and the format lambda
+// (`__lambda_fmt_N`) must be checked after the closure that hosts it: the reverse
+// walk of checkModule used to reach the format lambda first, find no capture entry
+// for `i`, and report `unknown name i`. The four prints interleave, so the sum
+// carries the assertion. Self-checks and returns 42.
+#import std.io.{ println };
+#import std.thread as thread;
+#import std.atomics.{ Atomic };
+
+main :: fn() -> i32 {
+    acc: Atomic(i32) = .{ 0 };
+    p := &acc;
+    zone s: thread::Scope {
+        for i in 0..4 { s.spawn(fn() { println(" zone::fn{i}"); ign := p.add(i); }); }
+    }
+    if acc.get() != 6 { return 1; }
+    return 42;
+}

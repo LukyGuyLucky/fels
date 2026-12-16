@@ -4196,6 +4196,7 @@ test "exe: std.path / std.time / std.crypto / std.serde run correctly cross-modu
         .{ "tests/fixtures/lang/static_run_app.fels", "exe_static_run_app" },
         .{ "tests/fixtures/lang/try_defer_app.fels", "exe_try_defer_app" },
         .{ "tests/fixtures/lang/zone_names_app.fels", "exe_zone_names_app" },
+        .{ "tests/fixtures/lang/closure_format_app.fels", "exe_closure_format_app" },
         .{ "tests/fixtures/stdlib/sync_app.fels", "exe_sync_app" },
         .{ "tests/fixtures/stdlib/thread_scope_app.fels", "exe_thread_scope_app" },
         .{ "tests/fixtures/stdlib/com_app.fels", "exe_com_app" },

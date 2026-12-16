@@ -2624,10 +2624,26 @@ const Checker = struct {
             if (isLiftedLambda(item)) continue;
             try self.checkItemTolerant(item);
         }
+        // A format lambda (`__lambda_fmt_N`) captures locals of the function it sits
+        // in, and those captures are recorded when that function is checked. It is
+        // appended at the end of the module, so the reverse walk reaches it first,
+        // before its host has run `resolveLambdaCaptures`. Check format lambdas only
+        // after every other lifted lambda.
         var i = module.items.len;
         while (i > 0) {
             i -= 1;
-            if (isLiftedLambda(module.items[i])) try self.checkItemTolerant(module.items[i]);
+            const item = module.items[i];
+            if (!isLiftedLambda(item)) continue;
+            if (std.mem.startsWith(u8, item.function.name, "__lambda_fmt_")) continue;
+            try self.checkItemTolerant(item);
+        }
+        i = module.items.len;
+        while (i > 0) {
+            i -= 1;
+            const item = module.items[i];
+            if (!isLiftedLambda(item)) continue;
+            if (!std.mem.startsWith(u8, item.function.name, "__lambda_fmt_")) continue;
+            try self.checkItemTolerant(item);
         }
     }
 
