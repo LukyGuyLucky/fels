@@ -1057,54 +1057,59 @@ fn lowerModuleInner(allocator: std.mem.Allocator, front_end: pipeline.FrontEnd, 
                 }
                 if (externLibName(decl.attrs)) |lib| try addExternLib(allocator, &extern_libs, lib);
             },
-            .interface_impl => |impl| {
-                for (impl.methods) |method| {
-                    const mangled = try interfaceMethodName(allocator, linkNameFor(front_end.symbols, impl.file_name, impl.type_name), linkNameFor(front_end.symbols, impl.file_name, impl.interface_name), method.name);
-                    if (cvm != null) ui.item(method.name, impl.file_name);
-                    try functions.append(allocator, try lowerInterfaceMethod(
-                        allocator,
-                        front_end.types,
-                        front_end.symbols,
-                        front_end.module,
-                        impl,
-                        method,
-                        mangled,
-                        cvm,
-                        error_codes,
-                    ));
-                }
-                var method_names = std.ArrayList([]const u8).empty;
-                errdefer method_names.deinit(allocator);
-                const interface_id = resolveTopLevel(front_end.symbols, impl.file_name, impl.interface_name) orelse {
-                    diag_mod.printIce("interface symbol not found during vtable generation", @src());
-                    return error.LoweringFailed;
-                };
-                const layout = front_end.types.layouts.get(interface_id) orelse {
-                    diag_mod.printIce("interface layout not found during vtable generation", @src());
-                    return error.LoweringFailed;
-                };
-                const interface_methods = switch (layout.kind) {
-                    .interface_type => |methods| methods,
-                    else => {
-                        diag_mod.printIce("expected interface layout but found something else", @src());
-                        return error.LoweringFailed;
-                    },
-                };
-                for (interface_methods) |method| {
-                    try method_names.append(allocator, try interfaceMethodName(
-                        allocator,
-                        linkNameFor(front_end.symbols, impl.file_name, impl.type_name),
-                        linkNameFor(front_end.symbols, impl.file_name, impl.interface_name),
-                        method.name,
-                    ));
-                }
-                try vtables.append(allocator, .{
-                    .name = try interfaceVTableName(allocator, linkNameFor(front_end.symbols, impl.file_name, impl.type_name), linkNameFor(front_end.symbols, impl.file_name, impl.interface_name)),
-                    .methods = try method_names.toOwnedSlice(allocator),
-                });
-            },
+            .interface_impl => {},
             .system_library => |decl| try addExternLib(allocator, &extern_libs, decl.name),
+     }
+    }
+
+    // One `Type as Interface` impl per concrete type: a plain impl registered at
+    // its declaration, a generic one per instantiation. Each carries its own
+    // `Self`, so a generic instance's methods see the instance's layout, not the
+    // template's (which has none).
+    for (front_end.types.impl_instances.items) |inst| {
+        const impl = inst.impl;
+        _ = enterTypeScope(front_end.symbols, front_end.types, impl.file_name);
+        const type_link = front_end.symbols.symbol(inst.inst_id).link_name;
+        const interface_link = linkNameFor(front_end.symbols, impl.file_name, impl.interface_name);
+        for (impl.methods) |method| {
+            const mangled = try interfaceMethodName(allocator, type_link, interface_link, method.name);
+            if (cvm != null) ui.item(method.name, impl.file_name);
+            try functions.append(allocator, try lowerInterfaceMethod(
+                allocator,
+                front_end.types,
+                front_end.symbols,
+                front_end.module,
+                type_link,
+                method,
+                mangled,
+                cvm,
+                error_codes,
+            ));
         }
+        var method_names = std.ArrayList([]const u8).empty;
+        errdefer method_names.deinit(allocator);
+        const interface_id = resolveTopLevel(front_end.symbols, impl.file_name, impl.interface_name) orelse {
+            diag_mod.printIce("interface symbol not found during vtable generation", @src());
+            return error.LoweringFailed;
+        };
+        const layout = front_end.types.layouts.get(interface_id) orelse {
+            diag_mod.printIce("interface layout not found during vtable generation", @src());
+            return error.LoweringFailed;
+        };
+        const interface_methods = switch (layout.kind) {
+            .interface_type => |methods| methods,
+            else => {
+                diag_mod.printIce("expected interface layout but found something else", @src());
+                return error.LoweringFailed;
+            },
+        };
+        for (interface_methods) |method| {
+            try method_names.append(allocator, try interfaceMethodName(allocator, type_link, interface_link, method.name));
+        }
+        try vtables.append(allocator, .{
+            .name = try interfaceVTableName(allocator, type_link, interface_link),
+            .methods = try method_names.toOwnedSlice(allocator),
+        });
     }
 
     // Emit generic struct instantiations as concrete StructDef entries.
@@ -1219,9 +1224,11 @@ fn loweredFunctionCount(front_end: pipeline.FrontEnd) usize {
         .function => |decl| if (decl.type_params.len == 0 and !fnIsComptimeOnly(decl)) {
             n += 1;
         },
-        .interface_impl => |impl| n += impl.methods.len,
         else => {},
     };
+    // Impl methods come from `impl_instances`, not `module.items`: a generic
+    // template's impl appears once in the AST but is lowered once per instance.
+    for (front_end.types.impl_instances.items) |inst| n += inst.impl.methods.len;
     return n;
 }
 
@@ -1939,6 +1946,25 @@ fn lowerFunctionInstantiation(
 }
 
 fn lowerTypeWithBindingAndSymbols(allocator: std.mem.Allocator, ty: ast.TypeRef, binding: []const sema.TypeArg, types: sema.TypeEnv, symbols: sema.SymbolTable) !IrType {
+    // A pointer to a named interface type lowers to a fat interface pointer
+    // ({ data: ptr, vtable: ptr }), not a thin pointer to the interface's
+    // (nonexistent) struct layout — mirrors lowerAstTypeWithEnv and
+    // lowerTypeReplacingSelf. Missing here, a generic instantiation laid the
+    // field out at 8 bytes while the constructed value stayed 16.
+    const ptr_inner_ast: ?ast.TypeRef = switch (ty) {
+        .pointer => |p| p.inner.*,
+        .many_pointer => |p| p.inner.*,
+        else => null,
+    };
+    if (ptr_inner_ast) |inner_ty| switch (inner_ty) {
+        .named => |named| if (!std.mem.eql(u8, named.name, "Self")) {
+            if (resolveTypeName(symbols, named.name)) |id| {
+                if (types.layouts.get(id)) |layout| if (layout.kind == .interface_type)
+                    return .{ .interface_value = typeLinkName(named.name, named.namespace) };
+            }
+        },
+        else => {},
+    };
     switch (ty) {
         .type_param => |tp| {
             for (binding) |arg| {
@@ -2064,7 +2090,7 @@ fn lowerInterfaceMethod(
     types: sema.TypeEnv,
     symbols: sema.SymbolTable,
     module: ast.Module,
-    impl: ast.InterfaceImpl,
+    self_name: []const u8,
     decl: ast.FunctionDecl,
     mangled_name: []const u8,
     cvm: ?*ComptimeVm,
@@ -2074,10 +2100,11 @@ fn lowerInterfaceMethod(
     defer type_scope = outer_scope;
     var params: std.ArrayList(IrParam) = .empty;
     errdefer params.deinit(allocator);
-    // `Self` is the type by its link name: a type whose name another module uses too
-    // (`tcp::TcpStream`, which std.net names again) has a qualified one, and by the bare name
-    // the IR found no struct, so every field read through `self` was undef.
-    const self_name = linkNameFor(symbols, impl.file_name, impl.type_name);
+    // `Self` is the type by its link name, passed in by the caller: a plain impl's
+    // struct, or a generic instance's (`Box__T_i32`), whose layout differs from the
+    // template's. A type whose name another module uses too (`tcp::TcpStream`, which
+    // std.net names again) has a qualified link name, and by the bare name the IR
+    // found no struct, so every field read through `self` was undef.
     for (decl.params) |param| try params.append(allocator, .{
         .name = param.name,
         .ty = try lowerTypeReplacingSelf(allocator, param.ty, self_name, types, symbols),
@@ -6646,6 +6673,7 @@ const FunctionLowerer = struct {
             );
             return error.LoweringFailed;
         };
+       
         return self.emit(.{ .interface_value = interface_name }, .{ .interface_make = .{
             .data = try self.lowerExpr(expr),
             .vtable = try interfaceVTableName(self.allocator, concrete_name, interface_name),

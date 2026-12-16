@@ -553,7 +553,12 @@ pub const Capture = struct {
 /// concrete type implements. IR turns it into a direct call to the
 /// `{type}.{interface}.{method}` function.
 pub const ImplMethodCall = struct {
+    /// The implementing type's link name. For a generic instance this is the
+    /// mangled form (`Box__T_i32`), which is what IR emits a call to.
     type_name: []const u8,
+    /// The source-level base name (`Box`). The language server matches this
+    /// against `ast.InterfaceImpl.type_name`, which never carries the mangling.
+    source_type_name: []const u8,
     interface_name: []const u8,
     method_name: []const u8,
 };
@@ -682,6 +687,11 @@ pub const TypeEnv = struct {
     /// `*Atomic(u32)` when the parameter is `*Atomic(T)` (see inferGenericCallImpl).
     generic_struct_instance_args: std.AutoHashMap(SymbolId, GenericApp) = undefined,
     interface_impls: std.StringHashMap(ast.InterfaceImpl) = undefined,
+    
+    /// Every `Type as Interface` impl, one entry per concrete type: plain impls
+    /// at their declaration, generic ones per instantiation.
+    impl_instances: std.ArrayList(ImplInstance) = .empty,
+    
     /// Integer-valued top-level constants by their symbols — so a `[N]T` array size can
     /// resolve a named const (`N :: 29`) or simple arithmetic over them. By symbol, not by
     /// name: two modules may each declare an `N` (`resolveArrayLen`).
@@ -788,6 +798,10 @@ pub const TypeEnv = struct {
         self.generic_struct_instances.deinit();
         self.generic_struct_instance_args.deinit();
         self.interface_impls.deinit();
+	
+	for (self.impl_instances.items) |instance| allocator.free(instance.binding);
+        self.impl_instances.deinit(allocator);
+	
         var lf = self.lambda_free.valueIterator();
         while (lf.next()) |v| allocator.free(v.*);
         self.lambda_free.deinit();
@@ -828,6 +842,21 @@ pub const GenericInstantiation = struct {
     /// `where` rejection at the call, not the function declaration.
     origin_span: Span = Span.new(0, 0),
 };
+
+/// One `Type as Interface` implementation bound to a concrete type: the type
+/// itself for a plain impl, or one instantiation of a generic struct. The IR
+/// emits the methods and the vtable from these, so it never re-derives a name.
+pub const ImplInstance = struct {
+    /// The concrete type: the struct's own symbol, or the instance's.
+    inst_id: SymbolId,
+    /// The generic template's symbol, or `inst_id` again for a plain impl.
+    template_id: SymbolId,
+    impl: ast.InterfaceImpl,
+    /// `Self` -> `Ty.named(inst_id)`, plus the instance's type arguments.
+    /// Owned by `TypeEnv`; freed in `deinit`.
+    binding: []const TypeArg,
+};
+
 
 /// A resolution-time `where`-predicate evaluator. Opaque to sema (the context is
 /// the resolution `ComptimeVm`, owned by pipeline) so sema never imports ir.
@@ -1486,12 +1515,13 @@ pub fn checkTypesForFormats(
         error.SemanticFailed => {},
         error.OutOfMemory => return error.OutOfMemory,
     };
-    var checked: usize = 0;
-    while (checked < checker.env.generic_instantiations.items.len) : (checked += 1) {
+   var checked: usize = 0;
+    while (checked < checker.env.generic_instantiations.items.len) {
         checker.checkGenericInstantiation(module, checked) catch |err| switch (err) {
             error.SemanticFailed => {},
             error.OutOfMemory => return error.OutOfMemory,
         };
+        checked += 1;
     }
     return checker.finish();
 }
@@ -1577,17 +1607,34 @@ pub fn checkTypesWithResolution(
     // New instantiations may be discovered while checking (e.g. generic calls inside
     // generic bodies), so iterate until stable.
     var checked: usize = 0;
-    while (checked < checker.env.generic_instantiations.items.len) {
-        checker.checkGenericInstantiation(module, checked) catch |err| switch (err) {
-            error.SemanticFailed => {
-                if (checker.diagnostics.items.len == 0)
-                    std.debug.print("{s}: error: semantic error (no further details)\n", .{file});
-                flushDiagnostics(allocator, checker.diagnostics.items, source, file);
-                return error.SemanticFailed;
-            },
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        checked += 1;
+    var checked_impls: usize = 0;
+    while (true) {
+        while (checked < checker.env.generic_instantiations.items.len) {
+            checker.checkGenericInstantiation(module, checked) catch |err| switch (err) {
+                error.SemanticFailed => {
+                    if (checker.diagnostics.items.len == 0)
+                        std.debug.print("{s}: error: semantic error (no further details)\n", .{file});
+                    flushDiagnostics(allocator, checker.diagnostics.items, source, file);
+                    return error.SemanticFailed;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            checked += 1;
+        }
+        const before = checker.env.generic_instantiations.items.len;
+        while (checked_impls < checker.pending_impl_checks.items.len) {
+            checker.checkPendingImpl(checked_impls) catch |err| switch (err) {
+                error.SemanticFailed => {
+                    if (checker.diagnostics.items.len == 0)
+                        std.debug.print("{s}: error: semantic error (no further details)\n", .{file});
+                    flushDiagnostics(allocator, checker.diagnostics.items, source, file);
+                    return error.SemanticFailed;
+                },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            checked_impls += 1;
+        }
+        if (checker.env.generic_instantiations.items.len == before) break;
     }
 
     return checker.finish();
@@ -1735,6 +1782,9 @@ const Checker = struct {
     /// instantiation (`liftedLambdaInstance`) keeps its captures under it.
     current_inst_name: ?[]const u8 = null,
     current_self_ty: ?Ty = null,
+    /// Interface implementations whose method bodies wait for a concrete
+      /// instantiation: a generic struct's `Self` has no layout at declaration time.
+      pending_impl_checks: std.ArrayList(PendingImplCheck) = .empty,
     unsafe_depth: usize = 0,
     /// The function being checked is `#spawns`: a closure parameter it passes on to another
     /// `#spawns` function was checked where it was called.
@@ -1821,7 +1871,13 @@ const Checker = struct {
     const_exprs: std.AutoHashMapUnmanaged(SymbolId, ast.Expr) = .empty,
 
     const TopConst = union(enum) { pending: ast.ConstDecl, in_progress };
-
+    
+    const PendingImplCheck = struct {
+          inst_id: SymbolId,
+          template_id: SymbolId,
+          impl: ast.InterfaceImpl,
+      };
+      
     fn init(allocator: std.mem.Allocator, symbols: SymbolTable) Checker {
         return .{
             .allocator = allocator,
@@ -1850,6 +1906,7 @@ const Checker = struct {
         self.top_consts.deinit(self.allocator);
         self.const_values.deinit(self.allocator);
         self.const_exprs.deinit(self.allocator);
+	self.pending_impl_checks.deinit(self.allocator);
     }
 
     // Diagnostics
@@ -3066,7 +3123,11 @@ const Checker = struct {
                 });
                 return error.SemanticFailed;
             }
-            try self.checkFunction(method);
+              // A generic struct's methods are checked per instantiation, where `Self`
+              // has a layout. At declaration time `Self` is the template, which has none.
+              if (!self.env.generic_struct_templates.contains(self.symbols.symbol(concrete_id).name))
+                  try self.checkFunction(method);
+          
         }
         for (impl.methods) |method| {
             var found = false;
@@ -3077,6 +3138,37 @@ const Checker = struct {
             if (!found) {
                 self.emitError(method.span, "method `{s}` is not declared by interface `{s}`", .{ method.name, impl.interface_name });
                 return error.SemanticFailed;
+            }
+        }
+
+        // A plain impl registers once, here, after every check passed. A generic
+        // struct's impl waits for each instantiation (see `instantiateConcrete`),
+        // where `Self` finally has a layout.
+        if (!self.env.generic_struct_templates.contains(self.symbols.symbol(concrete_id).name)) {
+            var already = false;
+            for (self.env.impl_instances.items) |existing| {
+                if (existing.inst_id == concrete_id and
+                    std.mem.eql(u8, existing.impl.interface_name, impl.interface_name))
+                {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                var inst_binding = std.ArrayList(TypeArg).empty;
+                errdefer inst_binding.deinit(self.allocator);
+                try inst_binding.append(self.allocator, .{
+                    .name = "Self",
+                    .ty = .{ .named = concrete_id },
+                });
+                const owned_binding = try inst_binding.toOwnedSlice(self.allocator);
+                errdefer self.allocator.free(owned_binding);
+                try self.env.impl_instances.append(self.allocator, .{
+                    .inst_id = concrete_id,
+                    .template_id = concrete_id,
+                    .impl = impl,
+                    .binding = owned_binding,
+                });
             }
         }
     }
@@ -5115,9 +5207,13 @@ const Checker = struct {
     /// call's result type, or null when no implemented interface declares it.
     fn resolveImplMethodCall(self: *Checker, call: ast.CallExpr, fld: ast.FieldExpr, base_ty: Ty) SemanticError!?Ty {
         const type_name = self.concreteReceiverTypeName(base_ty) orelse return null;
+        // Impls are declared against the source type name (`Box as Shape`), but a
+        // generic instance's symbol is mangled (`Box__T_i32`). Match on the
+        // template's base name so one impl serves every instance.
+        const lookup_name = if (typeSymbolOf(base_ty)) |tid| self.typeBaseName(tid) else type_name;
         var it = self.env.interface_impls.valueIterator();
         while (it.next()) |impl| {
-            if (!std.mem.eql(u8, impl.type_name, type_name)) continue;
+            if (!std.mem.eql(u8, impl.type_name, lookup_name)) continue;
             const interface_id = self.resolveSymbol(impl.interface_name) orelse continue;
             const method = self.findInterfaceMethod(interface_id, fld.name) orelse continue;
             const want_args = if (method.params.len > 0) method.params.len - 1 else 0;
@@ -5137,9 +5233,16 @@ const Checker = struct {
                 }
                 try self.requireIntLitFits(arg_expr, method.params[i + 1].ty);
             }
-            // The IR knows the type and the interface by their link names.
+           // The IR knows the type and the interface by their link names. A generic's
+            // impl is lowered once per instance, each under the instance's link name
+            // (`Box__T_i32.Shape.area`), so record the type's own link name.
+            const impl_type_name = if (typeSymbolOf(base_ty)) |tid|
+                self.symbols.symbol(tid).link_name
+            else
+                type_name;
             try self.env.impl_method_calls.put(call.callee.id, .{
-                .type_name = if (typeSymbolOf(base_ty)) |tid| self.symbols.symbol(tid).link_name else type_name,
+                .type_name = impl_type_name,
+                .source_type_name = lookup_name,
                 .interface_name = self.symbols.symbol(interface_id).link_name,
                 .method_name = fld.name,
             });
@@ -6439,7 +6542,7 @@ const Checker = struct {
                 },
             };
             const concrete_name = self.symbols.symbol(concrete_id).name;
-            const key = try interfaceImplKey(self.allocator, concrete_name, constraint.interface);
+            const key = try interfaceImplKey(self.allocator, self.typeBaseName(concrete_id), constraint.interface);
             if (!self.env.interface_impls.contains(key)) {
                 self.emitError(call.callee.span, "`{s}` does not implement `{s}`", .{ concrete_name, constraint.interface });
                 return error.SemanticFailed;
@@ -7001,10 +7104,71 @@ const Checker = struct {
             .is_union = strukt.is_union,
             .alignment = try self.alignAttrValue(tmpl),
         });
-
+        
+	// If this struct implements interfaces, its method bodies were skipped at
+          // declaration time (the template had no layout). Queue them now that the
+          // layout exists; the top-level driver checks them.
+          var impl_it = self.env.interface_impls.valueIterator();
+          while (impl_it.next()) |impl| {
+              if (!std.mem.eql(u8, impl.type_name, name)) continue;
+              try self.pending_impl_checks.append(self.allocator, .{
+                  .inst_id = inst_id,
+                  .template_id = template_id,
+                  .impl = impl.*,
+              });
+	      
+	      // The IR lowers this instance's methods and vtable from
+            // `impl_instances`: `Self` is the instance, the template's
+            // parameters keep their concrete arguments.
+            var inst_binding = std.ArrayList(TypeArg).empty;
+            errdefer inst_binding.deinit(self.allocator);
+            try inst_binding.append(self.allocator, .{
+                .name = "Self",
+                .ty = .{ .named = inst_id },
+            });
+            try inst_binding.appendSlice(self.allocator, binding.items);
+            const owned_binding = try inst_binding.toOwnedSlice(self.allocator);
+            errdefer self.allocator.free(owned_binding);
+            try self.env.impl_instances.append(self.allocator, .{
+                .inst_id = inst_id,
+                .template_id = template_id,
+                .impl = impl.*,
+                .binding = owned_binding,
+            });
+	      
+          }
+	  
         return .{ .named = inst_id };
     }
-
+    
+    /// Check the method bodies of one queued interface implementation, now that
+      /// the concrete instantiation's layout exists.
+      fn checkPendingImpl(self: *Checker, index: usize) SemanticError!void {
+          const entry = self.pending_impl_checks.items[index];
+          const app = self.env.generic_struct_instance_args.get(entry.inst_id) orelse return;
+          const tmpl_name = self.symbols.symbol(entry.template_id).name;
+          const tmpl = self.env.generic_struct_templates.get(tmpl_name) orelse return;
+          const strukt = switch (tmpl.kind) {
+              .struct_type => |s| s,
+              else => return,
+          };
+          if (strukt.type_params.len != app.args.len) return;
+          var binding = std.ArrayList(TypeArg).empty;
+          defer binding.deinit(self.allocator);
+          for (strukt.type_params, app.args) |tp_name, arg_ty| {
+              try binding.append(self.allocator, .{ .name = tp_name, .ty = arg_ty });
+          }
+          const saved_self = self.current_self_ty;
+          const saved_bind = self.current_type_binding;
+          defer {
+              self.current_self_ty = saved_self;
+              self.current_type_binding = saved_bind;
+          }
+          self.current_self_ty = .{ .named = entry.inst_id };
+          self.current_type_binding = binding.items;
+          for (entry.impl.methods) |method| try self.checkFunction(method);
+      }
+    
     fn resolveTypeParam(self: *Checker, name: []const u8) ?Ty {
         // Check concrete binding first (during instantiation)
         for (self.current_type_binding) |arg| {
@@ -8576,7 +8740,7 @@ const Checker = struct {
         };
         const key = try interfaceImplKey(
             self.allocator,
-            self.symbols.symbol(concrete_id).name,
+            self.typeBaseName(concrete_id),
             self.symbols.symbol(interface_id).name,
         );
         return self.env.interface_impls.contains(key);

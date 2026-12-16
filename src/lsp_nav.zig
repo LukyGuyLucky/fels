@@ -602,7 +602,7 @@ const Ctx = struct {
 
     fn implMethodTarget(cx: *Ctx, b: *Builder, imc: sema.ImplMethodCall) ?u32 {
         for (cx.impls.items) |impl| {
-            if (!std.mem.eql(u8, impl.type_name, imc.type_name) or !std.mem.eql(u8, impl.interface_name, imc.interface_name)) continue;
+            if (!std.mem.eql(u8, impl.type_name, imc.source_type_name) or !std.mem.eql(u8, impl.interface_name, imc.interface_name)) continue;
             const iface = cx.syms.resolveVisible(impl.file_name, impl.interface_name) orelse continue;
             return cx.ifaceMethodTarget(b, iface, imc.method_name);
         }
