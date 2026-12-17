@@ -2637,10 +2637,11 @@ const Checker = struct {
             if (std.mem.startsWith(u8, item.function.name, "__lambda_fmt_")) continue;
             try self.checkItemTolerant(item);
         }
-        i = module.items.len;
-        while (i > 0) {
-            i -= 1;
-            const item = module.items[i];
+        // Forward, unlike the walk above: a format lambda is lifted outer-first, so the
+        // one nested inside comes later in `module.items`. Checking the outer one first is
+        // what records the inner one's captures (`resolveLambdaCaptures`), which the inner
+        // one then finds in scope.
+        for (module.items) |item| {
             if (!isLiftedLambda(item)) continue;
             if (!std.mem.startsWith(u8, item.function.name, "__lambda_fmt_")) continue;
             try self.checkItemTolerant(item);
@@ -5116,6 +5117,14 @@ const Checker = struct {
             // inline `compile(source)` path), accept the call as `void` so the
             // dependent code still checks. Args are still type-checked.
             if (name.len > 0 and name[0] == '@') {
+                if (!isKnownAtBuiltin(name)) {
+                    if (std.mem.eql(u8, name, "@truncate")) {
+                        self.emitError(call.callee.span, "unknown builtin `@truncate`: write `truncate_to(T, x)` to narrow an integer", .{});
+                    } else {
+                        self.emitError(call.callee.span, "unknown builtin `{s}`", .{name});
+                    }
+                    return error.SemanticFailed;
+                }
                 for (call.args) |arg| {
                     const arg_expr = switch (arg) {
                         .positional => |e| e,
@@ -6808,6 +6817,30 @@ const Checker = struct {
             .slice, .const_slice => |inner| {
                 try buf.appendSlice(self.allocator, if (ty == .const_slice) "cslice_" else "slice_");
                 try self.appendTyMangle(buf, inner.*);
+            },
+            .array => |arr| {
+                try buf.appendSlice(self.allocator, "arr");
+                const len_str = try std.fmt.allocPrint(self.allocator, "{d}_", .{arr.len});
+                defer self.allocator.free(len_str);
+                try buf.appendSlice(self.allocator, len_str);
+                try self.appendTyMangle(buf, arr.elem.*);
+            },
+            .fallible => |f| {
+                try buf.appendSlice(self.allocator, "fall_");
+                try self.appendTyMangle(buf, f.ok.*);
+                try buf.appendSlice(self.allocator, "_err_");
+                try self.appendTyMangle(buf, f.err.*);
+            },
+            .error_set => |variants| {
+                try buf.appendSlice(self.allocator, "errset");
+                for (variants) |v| {
+                    try buf.append(self.allocator, '_');
+                    try buf.appendSlice(self.allocator, v.name);
+                    if (v.payload) |p| {
+                        try buf.appendSlice(self.allocator, "_p_");
+                        try self.appendTyMangle(buf, p);
+                    }
+                }
             },
             else => try buf.appendSlice(self.allocator, tyMangle(ty)),
         }
@@ -8899,6 +8932,12 @@ fn isRuntimeNoReturnName(name: []const u8) bool {
     return std.mem.eql(u8, name, "@panic") or
         std.mem.eql(u8, name, "exit") or
         std.mem.eql(u8, name, "abort");
+}
+
+/// The builtins this compiler resolves itself: a `@name` outside this list is a
+/// mistake the user wrote, not a builtin this compiler has yet to learn.
+fn isKnownAtBuiltin(name: []const u8) bool {
+    return std.mem.eql(u8, name, "@panic");
 }
 
 pub fn tyMangle(ty: Ty) []const u8 {

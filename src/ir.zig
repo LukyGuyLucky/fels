@@ -1948,7 +1948,7 @@ fn lowerFunctionInstantiation(
 fn lowerTypeWithBindingAndSymbols(allocator: std.mem.Allocator, ty: ast.TypeRef, binding: []const sema.TypeArg, types: sema.TypeEnv, symbols: sema.SymbolTable) !IrType {
     // A pointer to a named interface type lowers to a fat interface pointer
     // ({ data: ptr, vtable: ptr }), not a thin pointer to the interface's
-    // (nonexistent) struct layout — mirrors lowerAstTypeWithEnv and
+    // (nonexistent) struct layout ï¿½ mirrors lowerAstTypeWithEnv and
     // lowerTypeReplacingSelf. Missing here, a generic instantiation laid the
     // field out at 8 bytes while the constructed value stayed 16.
     const ptr_inner_ast: ?ast.TypeRef = switch (ty) {
@@ -6917,6 +6917,30 @@ fn appendSemaTyMangle(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), ty:
         .slice, .const_slice => |inner| {
             try buf.appendSlice(allocator, if (ty == .const_slice) "cslice_" else "slice_");
             try appendSemaTyMangle(allocator, buf, inner.*, symbols);
+        },
+        .array => |arr| {
+            try buf.appendSlice(allocator, "arr");
+            const len_str = try std.fmt.allocPrint(allocator, "{d}_", .{arr.len});
+            defer allocator.free(len_str);
+            try buf.appendSlice(allocator, len_str);
+            try appendSemaTyMangle(allocator, buf, arr.elem.*, symbols);
+        },
+        .fallible => |f| {
+            try buf.appendSlice(allocator, "fall_");
+            try appendSemaTyMangle(allocator, buf, f.ok.*, symbols);
+            try buf.appendSlice(allocator, "_err_");
+            try appendSemaTyMangle(allocator, buf, f.err.*, symbols);
+        },
+        .error_set => |variants| {
+            try buf.appendSlice(allocator, "errset");
+            for (variants) |v| {
+                try buf.append(allocator, '_');
+                try buf.appendSlice(allocator, v.name);
+                if (v.payload) |pl| {
+                    try buf.appendSlice(allocator, "_p_");
+                    try appendSemaTyMangle(allocator, buf, pl, symbols);
+                }
+            }
         },
         else => try buf.appendSlice(allocator, sema.tyMangle(ty)),
     }

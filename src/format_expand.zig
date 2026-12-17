@@ -477,13 +477,14 @@ const Rewriter = struct {
         formatter.* = .{ .named = .{ .name = "Formatter", .span = span } };
         const params = try r.a.alloc(ast.Param, 1);
         params[0] = .{ .name = "__fmt", .ty = .{ .pointer = .{ .inner = formatter, .span = span } }, .span = span };
-        try r.added.append(r.a, .{ .function = .{
+       try r.added.append(r.a, .{ .function = .{
             .attrs = &.{},
             .name = name,
             .file_name = r.file,
             .source = r.source,
             .type_params = r.type_params,
             .type_constraints = r.type_constraints,
+            .local_consts = r.local_consts,
             .params = params,
             .return_ty = .{ .named = .{ .name = "void", .span = span } },
             .error_ty = null,

@@ -964,23 +964,33 @@ fn strictPass(
 /// The string literals passed to a `Format` parameter made the code of their format
 /// (`format_expand`). Which literals those are takes the types, so a tolerant pass notes them
 /// first; it runs only when some call passes a literal with a brace in it.
+///
+/// A format's braces may hold another format (`"{println("{i}")}"`): the rewrite parses the
+/// braces, so the inner literal is a node the pass above never saw. The two steps are thus
+/// repeated until a pass notes nothing.
 fn expandFormats(
     allocator: std.mem.Allocator,
     module: ast.Module,
     source: []const u8,
     file: []const u8,
 ) CompileError!ast.Module {
-    if (!format_expand.hasCandidates(module)) return module;
-    const pass = runSema(allocator, module, source, file, .formats) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The strict pass reports what is wrong.
-        else => return module,
-    };
-    if (pass.types.format_literals.count() == 0) return module;
-    return format_expand.rewrite(allocator, module, &pass.types.format_literals) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Reported => return error.SemanticFailed,
-    };
+    var current = module;
+    // A format nests in a format's braces, so the depth is bounded by the source text.
+    var round: usize = 0;
+    while (round < 32) : (round += 1) {
+        if (!format_expand.hasCandidates(current)) return current;
+        const pass = runSema(allocator, current, source, file, .formats) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The strict pass reports what is wrong.
+            else => return current,
+        };
+        if (pass.types.format_literals.count() == 0) return current;
+        current = format_expand.rewrite(allocator, current, &pass.types.format_literals) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Reported => return error.SemanticFailed,
+        };
+    }
+    return current;
 }
 
 /// One strict sema pass, with the `where` evaluator when there is one.
