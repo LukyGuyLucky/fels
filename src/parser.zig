@@ -2434,6 +2434,13 @@ pub const Parser = struct {
             errdefer params.deinit(self.allocator);
             if (!self.check(.r_paren)) {
                 while (true) {
+                    // A fn type may name its parameters, as a declaration does
+                    // (`fn(n: i32) -> i32`); the names mean nothing in a type,
+                    // so they are read and dropped.
+                    if (self.check(.ident) and self.peekKind(1) == .colon) {
+                        _ = self.advance(); // parameter name
+                        _ = self.advance(); // `:`
+                    }
                     try params.append(self.allocator, try self.parseType());
                     if (!self.match(.comma)) break;
                 }
