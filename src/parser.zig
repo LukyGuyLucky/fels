@@ -516,7 +516,8 @@ pub const Parser = struct {
         }
         _ = try self.expect(.colon_colon, "expected :: after declaration name");
 
-        if (self.match(.keyword_fn)) {
+        if (self.check(.keyword_fn) and self.fnStartsDeclaration(attrs)) {
+            _ = self.advance(); // consume `fn`
             var decl = try self.finishFunction(attrs, name, true);
             decl.is_public = is_public;
             return .{ .function = decl };
@@ -616,13 +617,38 @@ pub const Parser = struct {
         } };
     }
 
+    /// Whether `name :: fn ...` opens a function declaration rather than a
+    /// function *type* alias. Only two signals decide it: an `#extern` or
+    /// `#foreign` attribute means a declaration (its body lives elsewhere);
+    /// otherwise a `{` at paren depth 0 means a declaration and a `;` at
+    /// depth 0 means a type (`name :: fn(T) -> R;`). Parameter names are
+    /// deliberately NOT a signal -- `fn(n: i32)` sits in type position too,
+    /// and reading it as a declaration crashed codegen with InvalidIr.
+    fn fnStartsDeclaration(self: *Parser, attrs: []const ast.Attribute) bool {
+        for (attrs) |a| {
+            if (std.mem.eql(u8, a.name, "extern") or std.mem.eql(u8, a.name, "foreign")) return true;
+        }
+        var depth: usize = 0;
+        var i: usize = 1;
+        while (true) : (i += 1) {
+            switch (self.peekKind(i)) {
+                .l_paren => depth += 1,
+                .r_paren => { if (depth > 0) depth -= 1; },
+                .l_brace => if (depth == 0) return true,
+                .semicolon => if (depth == 0) return false,
+                .eof => return false,
+                else => {},
+            }
+        }
+    }
+
     /// Whether the current token begins a type (used to recognise `Name :: <type>`
     /// type aliases vs. value constants). Conservative: a bare ident RHS is NOT a
     /// type here, so `Foo :: Bar` remains a value constant.
     fn peekStartsType(self: *Parser) bool {
         return switch (self.peekKind(0)) {
             .keyword_i8, .keyword_i16, .keyword_i32, .keyword_i64, .keyword_isize, .keyword_u8, .keyword_u16, .keyword_u32, .keyword_u64, .keyword_usize, .keyword_bool, .keyword_void => true,
-            .l_bracket, .star, .l_bracket_star, .question, .keyword_borrow, .keyword_atomic => true,
+            .l_bracket, .star, .l_bracket_star, .question, .keyword_borrow, .keyword_atomic, .keyword_fn => true,
             else => false,
         };
     }
