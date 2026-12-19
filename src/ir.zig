@@ -2273,6 +2273,8 @@ const FunctionLowerer = struct {
     loop_stack: std.ArrayList(LoopContext) = .empty,
     yield_stack: std.ArrayList(YieldContext) = .empty,
     local_types: std.StringHashMap(IrType),
+    local_depth: std.StringHashMap(usize),   
+    local_scope_depth: usize,          
     current_return_ty: IrType = .void,
     active_zones: std.ArrayList([]const u8) = .empty,
     /// The kind of each zone in `active_zones` that is not `Arena`, by its name (an active
@@ -2320,6 +2322,8 @@ const FunctionLowerer = struct {
             .source = decl.source,
             .fn_name = decl.name,
             .local_types = std.StringHashMap(IrType).init(allocator),
+	    .local_depth = std.StringHashMap(usize).init(allocator),
+	    .local_scope_depth = 0,
             .local_alias = std.StringHashMap([]const u8).init(allocator),
             .lambda_captures = captures,
             .error_codes = error_codes,
@@ -2340,14 +2344,20 @@ const FunctionLowerer = struct {
     fn declareLocal(self: *FunctionLowerer, name: []const u8, ty: IrType) LowerError![]const u8 {
         const cur = self.curLocal(name);
         if (self.local_types.get(cur)) |old| {
-            if (sameLocalType(old, ty)) return cur;
+            // Same slot only when the live local was declared in this very scope.
+            // A same-name/same-type local from an enclosing scope is shadowed by a
+            // fresh slot, so the outer value survives the inner block.
+            const same_scope = (self.local_depth.get(cur) orelse 0) == self.local_scope_depth;
+            if (same_scope and sameLocalType(old, ty)) return cur;
             const uniq = try std.fmt.allocPrint(self.allocator, "{s}#{d}", .{ name, self.shadow_counter });
             self.shadow_counter += 1;
             try self.local_alias.put(name, uniq);
             try self.local_types.put(uniq, ty);
+            try self.local_depth.put(uniq, self.local_scope_depth);
             return uniq;
         }
         try self.local_types.put(name, ty);
+        try self.local_depth.put(name, self.local_scope_depth);
         return name;
     }
 
@@ -2370,10 +2380,13 @@ const FunctionLowerer = struct {
     /// undone on exit (`leaveScope`). Cheap when no collisions are active (the map
     /// is empty, which is the overwhelming common case).
     fn enterScope(self: *FunctionLowerer) LowerError!std.StringHashMap([]const u8) {
-        return self.local_alias.clone();
+        const saved = try self.local_alias.clone();
+        self.local_scope_depth += 1;
+        return saved;
     }
 
     fn leaveScope(self: *FunctionLowerer, saved: std.StringHashMap([]const u8)) void {
+        self.local_scope_depth -= 1;
         self.local_alias.deinit();
         self.local_alias = saved;
     }
@@ -2861,6 +2874,7 @@ const FunctionLowerer = struct {
         // (`for i in 0..256` and then `for i in 0..xs.len`). They had one 4-byte slot, and the
         // second loop stored its 8-byte index into it.
         const scope = try self.enterScope();
+	defer self.leaveScope(scope);
         const binding = try self.declareLocal(for_stmt.binding, loop_ty);
         try self.emitNoResult(loop_ty, .{ .store_local = .{ .name = binding, .value = start } });
         try self.emitNoResult(loop_ty, .{ .store_local = .{ .name = end_name, .value = end } });
@@ -2902,18 +2916,19 @@ const FunctionLowerer = struct {
         } });
         try self.emitNoResult(loop_ty, .{ .store_local = .{ .name = binding, .value = next } });
         try self.terminate(.{ .branch = cond_id });
-        self.leaveScope(scope);
+        
 
         _ = self.loop_stack.pop();
         self.startBlock(after_id, "for.range.after");
     }
-
+     
+     
     fn lowerForSlice(self: *FunctionLowerer, for_stmt: ast.ForSliceStmt) LowerError!void {
-        // `for x in it` over an iterator (sema recorded its `next` method) lowers
-        // to a `while it.next() |x|` loop rather than slice indexing.
         if (self.types.iterator_fors.get(for_stmt.iter.id)) |next_sym| {
             return self.lowerForIterator(for_stmt, next_sym);
         }
+        const scope = try self.enterScope();
+        defer self.leaveScope(scope);
         // `for x in v` over a collection: the loop goes over the slice `v.items()` returns.
         const items_sym = self.types.items_fors.get(for_stmt.iter.id);
         const iter_ty: IrType = if (items_sym != null)
@@ -3040,6 +3055,8 @@ const FunctionLowerer = struct {
     /// call `next(&it) -> ?T`, break on null, bind the payload to `x`. This is the
     /// same shape as `while it.next() |x|`.
     fn lowerForIterator(self: *FunctionLowerer, for_stmt: ast.ForSliceStmt, next_sym: sema.SymbolId) LowerError!void {
+        const scope = try self.enterScope();
+        defer self.leaveScope(scope);
         const sig = self.types.fn_sigs.get(next_sym) orelse return error.LoweringFailed;
         // A `next` of a generic struct (`mem::Split(u8)`) returns its type with the struct's type
         // parameters bound, and is called as the instance the checker made for the loop.
@@ -3087,9 +3104,11 @@ const FunctionLowerer = struct {
 
         self.startBlock(body_id, "for.iter.body");
         const payload = try self.emit(elem_ir, .{ .optional_payload = opt });
-        try self.emitNoResult(elem_ir, .{ .store_local = .{ .name = for_stmt.binding, .value = payload } });
+        const binding_name = try self.declareLocal(for_stmt.binding, elem_ir);
+        try self.emitNoResult(elem_ir, .{ .store_local = .{ .name = binding_name, .value = payload } });
         if (for_stmt.index_binding) |name| {
-            try self.emitNoResult(.usize, .{ .store_local = .{ .name = name, .value = .{ .local = index_name } } });
+            const index_binding = try self.declareLocal(name, .usize);
+            try self.emitNoResult(.usize, .{ .store_local = .{ .name = index_binding, .value = .{ .local = index_name } } });
         }
         try self.lowerBlock(for_stmt.body.statements, .{ .branch = incr_id });
 
