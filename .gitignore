@@ -34,3 +34,5 @@ test_out.txt
 *.a
 *.log
 *.bak
+# patch-test.ps1 leaves these beside the file it edits
+*.patchbak
