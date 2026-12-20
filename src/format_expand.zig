@@ -25,6 +25,11 @@ var next_id: ast.NodeId = 2_000_000_000;
 /// For the names of the functions made here.
 var lambda_count: u32 = 0;
 
+/// Starts the names over, as a compilation starts: a process may compile more than once.
+pub fn reset() void {
+    lambda_count = 0;
+}
+
 fn newId() ast.NodeId {
     next_id += 1;
     return next_id;

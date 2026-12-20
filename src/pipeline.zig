@@ -283,6 +283,7 @@ fn compileFileInternal(
     target_os: std.Target.Os.Tag,
     link_libc: bool,
 ) CompileError!FrontEnd {
+    format_expand.reset();
     const arena = try createFrontendArena(allocator);
     errdefer destroyFrontendArena(allocator, arena);
     const fe_allocator = arena.allocator();
