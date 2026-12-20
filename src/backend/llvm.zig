@@ -242,6 +242,29 @@ pub const LlvmBackend = struct {
                 std.debug.print("slab layout: {s} {any}: size {d} align {d}, LLVM size {d} align {d}\n", .{ @tagName(t.kind), ty, t.size, t.alignment, size, alignment });
                 bad += 1;
             }
+            if (t.kind == .struct_type) {
+                var si: ?slab.Struct = null;
+                for (s.structs) |st| { if (st.name == t.a) { si = st; break; } }
+                if (si) |st| {
+                    if ((st.flags & 3) == 0) {
+                        const n: u32 = @intCast(llvm_c.LLVMCountStructElementTypes(lty));
+                        // #align(N) appends a zero-length tail member (structs.zig alignTail);
+                        // it carries no data, so only the element count shifts.
+                        const want: u32 = st.fields_len + @as(u32, if (st.alignment > 0) 1 else 0);
+                        if (n != want) {
+                            std.debug.print("slab layout: {s} field count {d}, LLVM {d}\n", .{ s.str(st.name), st.fields_len, n });
+                            bad += 1;
+                        } else for (s.fields[st.fields_start..][0..st.fields_len], 0..) |f, k| {
+                            if (f.offset == slab.none) continue;
+                            const off = llvm_c.LLVMOffsetOfElement(td, lty, @intCast(k));
+                            if (off != @as(@TypeOf(off), f.offset)) {
+                                std.debug.print("slab layout: {s}.{s} at {d}, LLVM {d}\n", .{ s.str(st.name), s.str(f.name), f.offset, off });
+                                bad += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
         return bad;
     }
