@@ -19,6 +19,17 @@ the major version is `0`, any minor bump may break source compatibility.
   documentation, and neither is a comment after a field on the same line. The standard library
   and the `fels new` templates use them.
 
+### Fixed
+
+- **An internal compiler error no longer stands in front of a plain type error.** A call such
+  as `bufio::reader(&f, buf[:])` with `f: File ! FsError` used to crash the compiler, and then
+  report the unrelated `u32` must be a named struct. Checking a `$T: Native` constraint makes
+  the comptime VM build the module cache, and that build lowered every function in the module
+  - including ones sema had not checked yet, whose types were still unresolved. A body that
+  does not lower during the cache build now becomes an empty body (`lowerFunction`), and a
+  missing concrete type in an interface coercion fails quietly (`lowerInterfaceCoercion`);
+  the final lowering reports the real mistake at the right span.
+
 ## 0.14.0 - 2026-11-07
 
 Fels runs without an operating system: `--target uefi` makes a UEFI application and

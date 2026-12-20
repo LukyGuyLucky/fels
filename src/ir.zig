@@ -2039,7 +2039,14 @@ fn lowerFunction(allocator: std.mem.Allocator, types: sema.TypeEnv, symbols: sem
         lowerer.cvm = cvm;
         lowerer.ir_params = params.items;
         lowerer.current_return_ty = return_ty;
-        break :blk try lowerer.lowerBody(body);
+        break :blk lowerer.lowerBody(body) catch |err| switch (err) {
+            // Building the module the comptime VM reads (`cvm == null`), a body that does not
+            // lower yet - sema has not reached it, so a type it needs is still unresolved -
+            // becomes an empty body instead of failing the whole cache. The predicate that
+            // triggered the build runs fine; the final lowering reports the real mistake.
+            error.LoweringFailed => if (cvm == null) @as([]const IrBlock, &.{}) else return err,
+            else => return err,
+        };
     } else &.{};
 
     // The IR/LLVM/VM name is the symbol's linkage name (module-qualified only on
@@ -6683,6 +6690,10 @@ const FunctionLowerer = struct {
 
     fn lowerInterfaceCoercion(self: *FunctionLowerer, expr: ast.Expr, interface_name: []const u8) LowerError!Value {
         const concrete_name = self.concretePointerExprName(expr) orelse {
+            // The cache build (`cvm == null`) lowers bodies sema has not reached yet, so a
+            // concrete type can still be missing here. Fail quietly: `lowerFunction` turns
+            // this into an empty body, and the final lowering reports the real mistake.
+            if (self.cvm == null) return error.LoweringFailed;
             diag_mod.printIceAt(
                 "cannot resolve concrete type for interface coercion",
                 self.file_name,
