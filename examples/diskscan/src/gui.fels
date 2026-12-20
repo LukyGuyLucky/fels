@@ -176,7 +176,7 @@ put_size :: fn(buf: []u8, pos: usize, b: u64) -> usize {
     p = put_u64(buf, p, (b % div) * 10u64 / div);
     return put(buf, p, suf);
 }
-draw :: fn(hdc: usize, x: i32, y: i32, buf: []u8, n: usize) {
+draw :: fn(hdc: usize, x: i32, y: i32, buf: []const u8, n: usize) {
     if n == 0usize { return; }
     p := unsafe ((&buf[0]) as *const u8);
     ignored := TextOutA(hdc, x, y, p, n as i32);
@@ -530,7 +530,7 @@ paint_scanning :: fn(s: *State, mdc: usize) {
     ig3 := SetTextColor(mdc, rgb(150u32, 200u32, 255u32));
     draw(mdc, cx, cy + 22i32, s.scan_path, s.scan_path.len);
     ig4 := SetTextColor(mdc, rgb(130u32, 130u32, 135u32));
-    draw(mdc, cx, cy + 48i32, "reading the directory tree — large drives can take a moment", 58usize);
+    draw(mdc, cx, cy + 48i32, "reading the directory tree - large drives can take a moment", 59usize);
     // indeterminate progress sweep
     pw: i32 = 260i32;
     bx := cx; by := cy + 76i32;
