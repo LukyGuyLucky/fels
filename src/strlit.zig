@@ -3,7 +3,7 @@
 const std = @import("std");
 
 /// The bytes a string literal stands for: the quotes removed and the escapes
-/// (\n \r \t \\ \" \' \0 \xHH \u{H…}) resolved. The IR keeps these bytes in `Imm.text`, so the comptime
+/// (\n \r \t \b \\ \" \' \0 \xHH \u{H…}) resolved. The IR keeps these bytes in `Imm.text`, so the comptime
 /// VM, static data and the LLVM backend see the same string.
 pub fn bytes(allocator: std.mem.Allocator, literal: []const u8) []const u8 {
     const text = trimQuotes(literal);
@@ -26,6 +26,7 @@ pub fn unescape(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
             'n' => try out.append(allocator, '\n'),
             'r' => try out.append(allocator, '\r'),
             't' => try out.append(allocator, '\t'),
+            'b' => try out.append(allocator, 0x08),
             '\\' => try out.append(allocator, '\\'),
             '"' => try out.append(allocator, '"'),
             '0' => try out.append(allocator, 0),
@@ -82,7 +83,7 @@ pub fn checkEscapes(literal: []const u8) ?BadEscape {
         if (literal[i] != '\\') continue;
         if (i + 1 >= literal.len) return null; // the lexer reports an unclosed literal
         switch (literal[i + 1]) {
-            'n', 'r', 't', '\\', '"', '\'', '0' => {},
+            'n', 'r', 't', 'b', '\\', '"', '\'', '0' => {},
             'x' => {
                 const ok = i + 3 < literal.len and std.ascii.isHex(literal[i + 2]) and std.ascii.isHex(literal[i + 3]);
                 if (!ok) return .{ .at = i, .len = 2, .msg = "`\\x` takes two hex digits, as in `\\x41`" };
@@ -99,7 +100,7 @@ pub fn checkEscapes(literal: []const u8) ?BadEscape {
             else => return .{
                 .at = i,
                 .len = 2,
-                .msg = "unknown escape; the escapes are \\n \\r \\t \\\\ \\\" \\' \\0 \\xHH and \\u{H…}",
+                .msg = "unknown escape; the escapes are \\n \\r \\t \\b \\\\ \\\" \\' \\0 \\xHH and \\u{H…}",
             },
         }
         i += 1;
@@ -118,6 +119,9 @@ test "a literal's escapes are resolved" {
     defer a.free(got); // it has escapes, so it is a new allocation
     try std.testing.expectEqualStrings("a\nb\"cA", got);
     try std.testing.expectEqualStrings("plain", bytes(a, "\"plain\""));
+    const bs = bytes(a, "\"x\\by\"");
+    defer a.free(bs);
+    try std.testing.expectEqualStrings("x\x08y", bs);
 }
 
 test "a \\u{…} escape is the UTF-8 of its code point" {

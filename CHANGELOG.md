@@ -7,6 +7,9 @@ the major version is `0`, any minor bump may break source compatibility.
 
 ### Added
 
+- **`\b` is a string escape**, a backspace (`0x08`), beside `\n`, `\r` and `\t`. The error
+  for an unknown escape lists it, and the syntax reference table has it.
+
 - **`fels doc`** writes a reference of a library's `pub` declarations from their `///`
   comments: a Markdown page per module (`-o <dir>`), or one `doc.json` (`--json`). A struct
   shows its fields and methods, an enum its variants. The standard library reference on

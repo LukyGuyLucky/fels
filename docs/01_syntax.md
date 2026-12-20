@@ -228,6 +228,7 @@ String literals go in double quotes, and their type is `[]const u8`.
 | `\"` | Double quote |
 | `\n` | Newline (LF) |
 | `\t` | Horizontal tab |
+| `\b` | Backspace (0x08) |
 | `\r` | Carriage return |
 | `\'` | Single quote |
 | `\0` | Null byte |
