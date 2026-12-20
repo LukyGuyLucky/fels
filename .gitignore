@@ -29,3 +29,8 @@ scratch/
 # Build caches inside examples
 .fels-cache/
 test_out.txt
+
+# Link outputs and stray logs (*.a sat beside *.lib unignored)
+*.a
+*.log
+*.bak
