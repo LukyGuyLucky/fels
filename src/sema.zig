@@ -1505,7 +1505,7 @@ pub fn checkTypesForFormats(
     source: []const u8,
     file: []const u8,
 ) error{OutOfMemory}!TypeEnv {
-    var checker = Checker.init(allocator, symbols.*);
+    var checker = try Checker.init(allocator, symbols.*);
     checker.source = source;
     checker.file = file;
     checker.tolerant = true;
@@ -1534,7 +1534,7 @@ fn checkTypesTolerantImpl(
     file: []const u8,
     record_locals: bool,
 ) error{OutOfMemory}!TypeEnv {
-    var checker = Checker.init(allocator, symbols.*);
+    var checker = try Checker.init(allocator, symbols.*);
     checker.source = source;
     checker.file = file;
     checker.tolerant = true;
@@ -1574,7 +1574,7 @@ pub fn checkTypesWithResolution(
     where_type_fn: ?WhereTypeEvalFn,
     const_seeds: ?*const std.AutoHashMap(SymbolId, u64),
 ) SemanticError!TypeEnv {
-    var checker = Checker.init(allocator, symbols.*);
+    var checker = try Checker.init(allocator, symbols.*);
     checker.source = source;
     checker.file = file;
     checker.where_eval_ctx = where_ctx;
@@ -1758,7 +1758,70 @@ fn readOnlyPeer(a: Ty, b: Ty) ?Ty {
     };
 }
 
+/// Per-function effect summary: bit i set ? the return value may alias
+/// storage reachable through parameter i.
+const FnEffects = struct {
+    ret_aliases: std.DynamicBitSetUnmanaged,
+    /// Conservative fallback: the function may return an alias of *some*
+    /// parameter, but the inference could not pin down which. Callers
+    /// must treat every argument as escaping.
+    all_params: bool = false,
+    /// `#fresh`: the author asserts the return value aliases nothing.
+    /// Short-circuits inference entirely.
+    fresh: bool = false,
+
+    fn deinit(self: *FnEffects, allocator: std.mem.Allocator) void {
+        self.ret_aliases.deinit(allocator);
+    }
+
+    fn clone(self: FnEffects, allocator: std.mem.Allocator) !FnEffects {
+        return .{
+            .ret_aliases = try self.ret_aliases.clone(allocator),
+            .all_params  = self.all_params,
+            .fresh       = self.fresh,
+        };
+     }
+};
+
+/// Shared mutable cache. Held behind a pointer because the recursive
+/// helpers take `self: Checker` by value; every copy must see one table.
+const EffectTable = struct {
+    allocator: std.mem.Allocator,
+    cache:     std.StringHashMap(*FnEffects),
+    decls:     std.StringHashMap(*const ast.FunctionDecl),
+    visiting:  std.ArrayList([]const u8),
+    /// Lazily created singleton returned when inference gives up.
+    /// Owned by this table; freed in `deinit`.
+    conservative: ?*FnEffects = null,
+
+    fn init(allocator: std.mem.Allocator) EffectTable {
+        return .{
+            .allocator = allocator,
+            .cache     = std.StringHashMap(*FnEffects).init(allocator),
+            .decls     = std.StringHashMap(*const ast.FunctionDecl).init(allocator),
+            .visiting  = .empty,
+        };
+    }
+
+    fn deinit(self: *EffectTable) void {
+        var it = self.cache.valueIterator();
+        while (it.next()) |slot| {
+            const e = slot.*;
+            e.deinit(self.allocator);
+            self.allocator.destroy(e);
+        }
+        self.cache.deinit();
+        self.decls.deinit();
+        self.visiting.deinit(self.allocator);
+        if (self.conservative) |c| {
+            c.deinit(self.allocator);
+            self.allocator.destroy(c);
+        }
+    }
+};
+
 const Checker = struct {
+    effects: *EffectTable,
     allocator: std.mem.Allocator,
     symbols: SymbolTable,
     env: TypeEnv,
@@ -1878,8 +1941,11 @@ const Checker = struct {
           impl: ast.InterfaceImpl,
       };
       
-    fn init(allocator: std.mem.Allocator, symbols: SymbolTable) Checker {
+    fn init(allocator: std.mem.Allocator, symbols: SymbolTable) error{OutOfMemory}!Checker {
+        const effects = try allocator.create(EffectTable);
+        effects.* = EffectTable.init(allocator);
         return .{
+            .effects = effects,
             .allocator = allocator,
             .symbols = symbols,
             .env = TypeEnv.init(allocator),
@@ -1906,7 +1972,9 @@ const Checker = struct {
         self.top_consts.deinit(self.allocator);
         self.const_values.deinit(self.allocator);
         self.const_exprs.deinit(self.allocator);
-	self.pending_impl_checks.deinit(self.allocator);
+        self.pending_impl_checks.deinit(self.allocator);
+        self.effects.deinit();
+        self.allocator.destroy(self.effects);
     }
 
     // Diagnostics
@@ -2164,6 +2232,180 @@ const Checker = struct {
         }
         return null;
     }
+    
+    /// The shared "we don't know" summary: every parameter escapes.
+    /// Created on first use so `EffectTable.init` stays infallible.
+    fn conservativeEffects(self: Checker) SemanticError!*const FnEffects {
+        if (self.effects.conservative) |c| return c;
+        const c = try self.effects.allocator.create(FnEffects);
+        c.* = .{
+            .ret_aliases = try std.DynamicBitSetUnmanaged.initEmpty(self.effects.allocator, 0),
+            .all_params  = true,
+            .fresh       = false,
+        };
+        self.effects.conservative = c;
+        return c;
+    }
+    
+    /// True when `name` is already on the inference stack, i.e. we reached
+    /// it through a recursive call.
+    fn isVisiting(self: Checker, name: []const u8) bool {
+        for (self.effects.visiting.items) |v| {
+            if (std.mem.eql(u8, v, name)) return true;
+        }
+        return false;
+    }
+    
+    /// Memoised effect summary for `name`, inferred on first demand.
+    /// The returned pointer lives in `self.effects.cache` (or is the shared
+    /// conservative singleton) and stays valid until the table is torn down.
+    ///
+    /// Pure syntax: reads `decls`, `attrs`, `params` and the body only.
+    /// Never touches `env`, `symbols` or `active_zones`, which is what makes
+    /// it safe to call from inside `exprZoneOwner`.
+    fn getFnEffects(self: Checker, name: []const u8) SemanticError!*const FnEffects {
+        if (self.effects.cache.get(name)) |cached| return cached;
+
+        // Recursion: the answer would depend on itself. Hand back the
+        // conservative summary; the outer frame overwrites the cache entry
+        // with its real result when it finishes.
+        if (self.isVisiting(name)) return try self.conservativeEffects();
+
+        const decl = self.effects.decls.get(name) orelse return try self.conservativeEffects();
+
+        try self.effects.visiting.append(self.effects.allocator, name);
+        defer _ = self.effects.visiting.pop();
+
+        const summary = try self.effects.allocator.create(FnEffects);
+        errdefer self.effects.allocator.destroy(summary);
+        summary.* = .{
+            .ret_aliases = try std.DynamicBitSetUnmanaged.initEmpty(self.effects.allocator, 0),
+            .all_params  = false,
+            .fresh       = false,
+        };
+
+        // `#fresh` is an escape hatch: trust the author, infer nothing.
+        // Both spellings accepted until we know which one the parser keeps.
+        for (decl.attrs) |attr| {
+            if (std.mem.eql(u8, attr.name, "fresh") or
+                std.mem.eql(u8, attr.name, "#fresh"))
+            {
+                summary.fresh = true;
+                try self.effects.cache.put(name, summary);
+                return summary;
+            }
+        }
+
+        if (decl.body) |body| {
+            try self.inferBodyEffects(summary, decl, body);
+        }
+
+        try self.effects.cache.put(name, summary);
+        return summary;
+    }
+    
+    /// Fill `summary` from `body` by a syntax-level walk: bit `i` is set when
+    /// the body returns something aliasing parameter `i` — the parameter
+    /// itself, its address (`&s[0]`, `&s.field`), or a slice of it (`s[1..]`).
+    ///
+    /// Bare `s[0]` and `s.field` stay clear: `s[0]` copies for `int[]` and
+    /// aliases for `string[]`, and syntax alone cannot tell which. Locals
+    /// aliasing a parameter and calls that forward one (`return wrap(s)`) stay
+    /// clear too; those bits are blind spots in the unsafe direction.
+    fn inferBodyEffects(
+        self: Checker,
+        summary: *FnEffects,
+        decl: *const ast.FunctionDecl,
+        body: ast.Block,
+    ) SemanticError!void {
+        if (decl.params.len == 0) return;
+        try summary.ret_aliases.resize(self.effects.allocator, decl.params.len, false);
+        collectRetAliases(body, decl.params, &summary.ret_aliases);
+    }
+    
+    /// The parameter index `expr` aliases, if any. `through_address` records
+    /// that we sit below an `&`, where a subscript or field access points into
+    /// the parameter's storage whatever the element type is. Bare `s[0]` and
+    /// `s.field` stay opaque: `s[0]` copies for `int[]` and aliases for
+    /// `string[]`, and syntax alone cannot tell which.
+    fn retAliasParamIndex(
+        expr: ast.Expr,
+        params: []const ast.Param,
+        through_address: bool,
+    ) ?usize {
+        switch (expr.kind) {
+            .ident => |name| {
+                for (params, 0..) |p, i| {
+                    if (std.mem.eql(u8, p.name, name)) return i;
+                }
+                return null;
+            },
+            .unary => |u| {
+                if (u.op != .address_of) return null;
+                return retAliasParamIndex(u.expr.*, params, true);
+            },
+            // A slice is always a view of its base, so it peels unconditionally
+            // and licenses peeling a subscript beneath it: `s[0][1..]` views `s`.
+            .slice => |s| return retAliasParamIndex(s.base.*, params, true),
+            .field => |f| {
+                if (!through_address) return null;
+                return retAliasParamIndex(f.base.*, params, through_address);
+            },
+            .index => |ix| {
+                if (!through_address) return null;
+                return retAliasParamIndex(ix.base.*, params, through_address);
+            },
+            else => return null,
+        }
+    }
+    
+    /// Syntax-level scan: set bit `i` when the body contains `return <param i>`.
+    ///
+    /// Deliberately syntactic. `getFnEffects` is lazy and may run before the
+    /// callee's body has been checked, so no semantic query (`exprZoneOwner`,
+    /// `env.expr_types`) is valid here — the parameter names are all we can
+    /// trust. Shapes this does not recognise (`return s.field`, `return &s[0]`,
+    /// `return wrap(s)`) leave their bit clear: a blind spot in the unsafe
+    /// direction, to be closed alongside making `all_params` a real fallback
+    /// in `zoneOwnerViaCallee`.
+    fn collectRetAliases(
+        block: ast.Block,
+        params: []const ast.Param,
+        bits: *std.DynamicBitSetUnmanaged,
+    ) void {
+        for (block.statements) |stmt| collectRetAliasesStmt(stmt, params, bits);
+    }
+
+    fn collectRetAliasesStmt(
+        stmt: ast.Stmt,
+        params: []const ast.Param,
+        bits: *std.DynamicBitSetUnmanaged,
+    ) void {
+        switch (stmt) {
+            .return_stmt => |ret| {
+                const value = ret.value orelse return;
+                const idx = retAliasParamIndex(value, params, false) orelse return;
+                bits.set(idx);
+            },
+            .if_stmt => |iff| {
+                collectRetAliases(iff.then_block, params, bits);
+                if (iff.else_block) |eb| collectRetAliases(eb, params, bits);
+            },
+            .zone_block => |zb| collectRetAliases(zb.body, params, bits),
+            .unsafe_block => |b| collectRetAliases(b, params, bits),
+            .comptime_run => |b| collectRetAliases(b, params, bits),
+            .comptime_if => |ci| {
+                collectRetAliases(ci.then_block, params, bits);
+                if (ci.else_block) |eb| collectRetAliases(eb, params, bits);
+            },
+            .comptime_for => |cf| collectRetAliases(cf.body, params, bits),
+            .match_stmt => |m| for (m.arms) |arm| collectRetAliases(arm.body, params, bits),
+	    .while_stmt => |w| collectRetAliases(w.body, params, bits),
+            .for_range => |fr| collectRetAliases(fr.body, params, bits),
+            .for_slice => |fs| collectRetAliases(fs.body, params, bits),
+            else => {},
+        }
+    }
 
     /// Record (or with null forget) that local `name` holds an address in this frame.
     fn setLocalFramePtr(self: *Checker, name: []const u8, target: ?FrameAddress) !void {
@@ -2189,7 +2431,16 @@ const Checker = struct {
             for (frame.captures) |c| if (std.mem.eql(u8, c.name, name)) return null;
             for (frame.params) |p| if (std.mem.eql(u8, p.name, name)) return .{ .kind = .param, .name = name };
         }
-        return .{ .kind = .local, .name = name };
+       return .{ .kind = .local, .name = name };
+    }
+
+    /// Whether `name` is a parameter of the function being checked. The return
+    /// check uses it to tell a `borrow` parameter forwarded as-is (legal: the
+    /// memory is the caller's) from any other zone-owned value (illegal).
+    fn isCurrentParam(self: Checker, name: []const u8) bool {
+        const frame = self.current_frame orelse return false;
+        for (frame.params) |p| if (std.mem.eql(u8, p.name, name)) return true;
+        return false;
     }
 
     /// The type sema gave `expr`. A local's name is not recorded per use, so it is
@@ -2530,6 +2781,13 @@ const Checker = struct {
 
     fn checkModule(self: *Checker, module: ast.Module) SemanticError!void {
         self.module_items = module.items;
+        // Pass 1: index function bodies so effect inference can chase callees.
+        // Iterate by pointer — `&item.function` on a by-value loop variable
+        // would be a dangling stack address.
+        for (module.items) |*item| switch (item.*) {
+            .function => |*decl| try self.effects.decls.put(decl.name, decl),
+            else => {},
+        };
         // Pre-fold integer-valued top-level constants FIRST (before collecting
         // struct layouts), so a `[N]T` array field/local resolves its named-const
         // size (`N :: 29`) or simple arithmetic over them. A few passes let a const
@@ -3719,9 +3977,15 @@ const Checker = struct {
                 }
                 const actual_ty: Ty = if (ret.value) |value| try self.inferExprExpecting(value, self.current_return_ty) else .void;
                 if (ret.value) |value| if (self.exprZoneOwner(value)) |owner| {
-                    const source = if (owner.kind == .borrow) "borrowed value" else "zone-owned value";
-                    self.emitError(ret.span, "{s} from `{s}` cannot be returned", .{ source, owner.name });
-                    return error.SemanticFailed;
+                    // A `borrow` parameter returned as-is is a forward: the memory
+                    // belongs to the caller, who handed it in. The alias travels back
+                    // through the call-site summary (`ret_aliases`), so the escape is
+                    // caught where the value finally lands, not at this boundary.
+                    if (!(owner.kind == .borrow and self.isCurrentParam(owner.name))) {
+                        const source = if (owner.kind == .borrow) "borrowed value" else "zone-owned value";
+                        self.emitError(ret.span, "{s} from `{s}` cannot be returned", .{ source, owner.name });
+                        return error.SemanticFailed;
+                    }
                 };
                 if (ret.value) |value| try self.rejectFrameAddressReturn(value);
                 // A capturing closure's environment lives in this function, so
@@ -6238,6 +6502,10 @@ const Checker = struct {
                 for (values) |value| if (self.exprZoneOwner(value)) |owner| break :blk owner;
                 break :blk null;
             },
+            .struct_literal => |inits| blk: {
+                for (inits) |field_init| if (self.exprZoneOwner(field_init.value)) |owner| break :blk owner;
+                break :blk null;
+            },
             .call => |call| blk: {
                 if (call.callee.kind == .field) {
                     const field = call.callee.kind.field;
@@ -6250,6 +6518,37 @@ const Checker = struct {
                             };
                         }
                     }
+                }
+                if (call.callee.kind == .scope_access) {
+                    const access = call.callee.kind.scope_access;
+                    if (isArenaTakingStdFn(access.member)) {
+                        for (call.args) |arg| {
+                            const value = switch (arg) {
+                                .positional => |e| e,
+                                .named => |n| n.value,
+                            };
+                            switch (value.kind) {
+                                .unary => |unary| {
+                                    if (unary.op != .address_of) continue;
+                                    switch (unary.expr.kind) {
+                                        .ident => |zone_name| {
+                                            for (self.active_zones.items) |zone| {
+                                                if (std.mem.eql(u8, zone.name, zone_name)) break :blk .{
+                                                    .name = zone.name,
+                                                    .scope_depth = zone.scope_depth,
+                                                };
+                                            }
+                                        },
+                                        else => {},
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+                }
+               if (call.callee.kind == .ident) {
+                    if (self.zoneOwnerViaCallee(call.callee.kind.ident, call.args)) |owner| break :blk owner;
                 }
                 break :blk null;
             },
@@ -6307,7 +6606,34 @@ const Checker = struct {
             .named => |named| .{ .named = .{ .name = named.name, .value = as_type } },
         });
     }
-
+    
+    /// The owner a call hands back, when the callee's summary says its return
+    /// value aliases one of its parameters.
+    ///
+    /// The owner is resolved in the caller's frame, so its `scope_depth` is
+    /// already the caller's: a callee's parameters sit at depth 0 (see the
+    /// `ZoneOwner` built for params), but the memory they were handed belongs
+    /// to whoever passed it. Nothing from the callee's frame leaks out.
+    ///
+    /// Only `ret_aliases` is consulted. `all_params` means "the body could not
+    /// be summarised", which today is every function with parameters; treating
+    /// it as an alias here would flag every call outside the whitelist. It
+    /// stays unused until stage 2 can narrow it.
+    fn zoneOwnerViaCallee(self: Checker, name: []const u8, args: []const ast.CallArg) ?ZoneOwner {
+        const summary = self.getFnEffects(name) catch return null;
+        const aliases = summary.ret_aliases;
+        for (args, 0..) |arg, i| {
+            if (i >= aliases.bit_length) break;
+            if (!aliases.isSet(i)) continue;
+            const value = switch (arg) {
+                .positional => |e| e,
+                .named => |n| n.value,
+            };
+            if (self.exprZoneOwner(value)) |owner| return owner;
+        }
+        return null;
+    }
+    
     /// Whether `name` is a type parameter, `Self`, a declared type or a builtin type, a
     /// variable of that name notwithstanding.
     fn identIsType(self: *Checker, name: []const u8) bool {
@@ -8874,6 +9200,16 @@ fn isArenaAllocMethod(name: []const u8) bool {
         "try_alloc", "try_alloc_bytes",
     };
     for (allocs) |a| if (std.mem.eql(u8, name, a)) return true;
+    return false;
+}
+
+/// Standard-library functions that take `&Arena` and hand back memory from it.
+/// What they return belongs to the zone whose handle was passed.
+fn isArenaTakingStdFn(name: []const u8) bool {
+    const fns = [_][]const u8{
+        "read_all", "read_line", "read_dir",
+    };
+    for (fns) |f| if (std.mem.eql(u8, name, f)) return true;
     return false;
 }
 
