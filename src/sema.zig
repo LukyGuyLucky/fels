@@ -2444,6 +2444,18 @@ const Checker = struct {
                     bits.set(idx);
                     return;
                 }
+                // `return a.new_slice(...)`: memory carved out of an arena
+                // parameter belongs to the caller's arena, so it escapes with
+                // the parameter. Mark that parameter.
+                switch (value.kind) {
+                    .call => |alloc_call| if (alloc_call.callee.kind == .field) {
+                        const f = alloc_call.callee.kind.field;
+                        if (f.base.kind == .ident and isArenaAllocMethod(f.name)) {
+                            if (retAliasParamIndex(f.base.*, params, aliases.items, false)) |idx| bits.set(idx);
+                        }
+                    },
+                    else => {},
+                }
                 // `return wrap(s)`: the callee's summary says which of its
                 // parameters come back; map each to ours.
                 const call = switch (value.kind) {
@@ -6657,6 +6669,7 @@ const Checker = struct {
                                 .scope_depth = zone.scope_depth,
                             };
                         }
+                        if (self.lookupZoneOwner(zone_name)) |owner| break :blk owner;
                     }
                 }
                 if (call.callee.kind == .scope_access) {
@@ -6771,6 +6784,20 @@ const Checker = struct {
                 .named => |n| n.value,
             };
             if (self.exprZoneOwner(value)) |owner| return owner;
+            // `helper(&z)`: a zone handle has no owner-table entry of its own —
+            // the alloc-method branch reaches zones by name, not through the
+            // table. Peel the address so `&z` still maps back to `z`.
+            if (value.kind == .unary) {
+                const unary = value.kind.unary;
+                if (unary.op == .address_of and unary.expr.kind == .ident) {
+                    for (self.active_zones.items) |zone| {
+                        if (std.mem.eql(u8, zone.name, unary.expr.kind.ident)) return .{
+                            .name = zone.name,
+                            .scope_depth = zone.scope_depth,
+                        };
+                    }
+                }
+            }
         }
         return null;
     }
