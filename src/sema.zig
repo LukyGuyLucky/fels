@@ -2306,12 +2306,12 @@ const Checker = struct {
     
     /// Fill `summary` from `body` by a syntax-level walk: bit `i` is set when
     /// the body returns something aliasing parameter `i` — the parameter
-    /// itself, its address (`&s[0]`, `&s.field`), or a slice of it (`s[1..]`).
+    /// itself, its address (`&s[0]`, `&s.field`), a slice of it (`s[1..]`), a
+    /// local bound to it, or the result of forwarding it through a call
+    /// (`return wrap(s)`).
     ///
     /// Bare `s[0]` and `s.field` stay clear: `s[0]` copies for `int[]` and
-    /// aliases for `string[]`, and syntax alone cannot tell which. Locals
-    /// aliasing a parameter and calls that forward one (`return wrap(s)`) stay
-    /// clear too; those bits are blind spots in the unsafe direction.
+    /// aliases for `string[]`, and syntax alone cannot tell which.
     fn inferBodyEffects(
         self: Checker,
         summary: *FnEffects,
@@ -2322,7 +2322,7 @@ const Checker = struct {
         try summary.ret_aliases.resize(self.effects.allocator, decl.params.len, false);
         var aliases: std.ArrayListUnmanaged(RetAlias) = .empty;
         defer aliases.deinit(self.effects.allocator);
-        collectRetAliases(body, decl.params, &summary.ret_aliases, &aliases, self.effects.allocator);
+        try collectRetAliases(self, body, decl.params, &summary.ret_aliases, &aliases, self.effects.allocator);
     }
     
     /// One row of the local alias table: local `name` holds parameter `param`.
@@ -2378,36 +2378,43 @@ const Checker = struct {
 
     /// Syntax-level scan: set bit `i` when the body returns something aliasing
     /// parameter `i` — the parameter itself, a local bound to it (`t := s;
-    /// return t;`), its address (`&s[0]`), or a slice of it (`s[1..]`).
+    /// return t;`), its address (`&s[0]`), a slice of it (`s[1..]`), or the
+    /// result of forwarding it through a call (`return wrap(s)`).
     ///
     /// Deliberately syntactic. `getFnEffects` is lazy and may run before the
     /// callee's body has been checked, so no semantic query (`exprZoneOwner`,
     /// `env.expr_types`) is valid here — parameter names and local bindings are
     /// all we can trust. Bare `s[0]` and `s.field` stay clear: `s[0]` copies for
     /// `int[]` and aliases for `string[]`, and syntax alone cannot tell which.
-    /// Calls that forward a parameter (`return wrap(s)`) stay clear too. Those
-    /// are blind spots in the unsafe direction, to be closed alongside making
-    /// `all_params` a real fallback in `zoneOwnerViaCallee`.
+    ///
+    /// Forwarding recurses through `getFnEffects`, which reads only the syntax
+    /// tree and is safe to call here. A cycle comes back as `all_params`, which
+    /// this scan reads as "nothing known" rather than "every parameter
+    /// escapes"; mutually recursive forwarders therefore under-report.
     fn collectRetAliases(
+        checker: Checker,
         block: ast.Block,
         params: []const ast.Param,
         bits: *std.DynamicBitSetUnmanaged,
         aliases: *std.ArrayListUnmanaged(RetAlias),
         allocator: std.mem.Allocator,
-    ) void {
-        for (block.statements) |stmt| collectRetAliasesStmt(stmt, params, bits, aliases, allocator);
+    ) SemanticError!void {
+        for (block.statements) |stmt| {
+            try collectRetAliasesStmt(checker, stmt, params, bits, aliases, allocator);
+        }
     }
 
     /// Enter a nested block: rows it adds die with it.
     fn collectRetAliasesScoped(
+        checker: Checker,
         block: ast.Block,
         params: []const ast.Param,
         bits: *std.DynamicBitSetUnmanaged,
         aliases: *std.ArrayListUnmanaged(RetAlias),
         allocator: std.mem.Allocator,
-    ) void {
+    ) SemanticError!void {
         const mark = aliases.items.len;
-        collectRetAliases(block, params, bits, aliases, allocator);
+        try collectRetAliases(checker, block, params, bits, aliases, allocator);
         aliases.shrinkRetainingCapacity(mark);
     }
 
@@ -2423,17 +2430,54 @@ const Checker = struct {
     }
 
     fn collectRetAliasesStmt(
+        checker: Checker,
         stmt: ast.Stmt,
         params: []const ast.Param,
         bits: *std.DynamicBitSetUnmanaged,
         aliases: *std.ArrayListUnmanaged(RetAlias),
         allocator: std.mem.Allocator,
-    ) void {
+    ) SemanticError!void {
         switch (stmt) {
             .return_stmt => |ret| {
                 const value = ret.value orelse return;
-                const idx = retAliasParamIndex(value, params, aliases.items, false) orelse return;
-                bits.set(idx);
+                if (retAliasParamIndex(value, params, aliases.items, false)) |idx| {
+                    bits.set(idx);
+                    return;
+                }
+                // `return wrap(s)`: the callee's summary says which of its
+                // parameters come back; map each to ours.
+                const call = switch (value.kind) {
+                    .call => |c| c,
+                    else => return,
+                };
+                const callee_name = switch (call.callee.kind) {
+                    .ident => |n| n,
+                    else => return,
+                };
+                // A named argument decouples argument order from parameter
+                // order; skip the call rather than guess the mapping.
+                for (call.args) |arg| {
+                    switch (arg) {
+                        .named => return,
+                        .positional => {},
+                    }
+                }
+                const eff = try checker.getFnEffects(callee_name);
+                // `all_params` means the body was not summarised (a cycle, an
+                // extern, another module). Reading it as "any parameter" would
+                // flag every such call; propagate nothing instead.
+                if (eff.all_params) return;
+                // Bit length is the callee's parameter count. A mismatch means
+                // type arguments or defaults shift the positions; skip.
+                if (eff.ret_aliases.bit_length != call.args.len) return;
+                for (call.args, 0..) |arg, j| {
+                    if (!eff.ret_aliases.isSet(j)) continue;
+                    const arg_value = switch (arg) {
+                        .positional => |e| e,
+                        .named => continue,
+                    };
+                    if (retAliasParamIndex(arg_value, params, aliases.items, false)) |idx| bits.set(idx);
+                }
             },
             .local_infer => |l| bindRetAlias(aliases, allocator, l.name, retAliasParamIndex(l.value, params, aliases.items, false)),
             .local_typed => |l| bindRetAlias(aliases, allocator, l.name, retAliasParamIndex(l.value, params, aliases.items, false)),
@@ -2454,50 +2498,50 @@ const Checker = struct {
                 const mark = aliases.items.len;
                 if (iff.binding) |b| bindRetAlias(aliases, allocator, b.name, null);
                 if (iff.payload_binding) |name| bindRetAlias(aliases, allocator, name, null);
-                collectRetAliases(iff.then_block, params, bits, aliases, allocator);
+                try collectRetAliases(checker, iff.then_block, params, bits, aliases, allocator);
                 aliases.shrinkRetainingCapacity(mark);
                 if (iff.else_block) |eb| {
-                    collectRetAliases(eb, params, bits, aliases, allocator);
+                    try collectRetAliases(checker, eb, params, bits, aliases, allocator);
                     aliases.shrinkRetainingCapacity(mark);
                 }
             },
             .while_stmt => |w| {
                 const mark = aliases.items.len;
                 if (w.payload_binding) |name| bindRetAlias(aliases, allocator, name, null);
-                collectRetAliases(w.body, params, bits, aliases, allocator);
+                try collectRetAliases(checker, w.body, params, bits, aliases, allocator);
                 aliases.shrinkRetainingCapacity(mark);
             },
             .for_range => |fr| {
                 const mark = aliases.items.len;
                 bindRetAlias(aliases, allocator, fr.binding, null);
-                collectRetAliases(fr.body, params, bits, aliases, allocator);
+                try collectRetAliases(checker, fr.body, params, bits, aliases, allocator);
                 aliases.shrinkRetainingCapacity(mark);
             },
             .for_slice => |fs| {
                 const mark = aliases.items.len;
                 bindRetAlias(aliases, allocator, fs.binding, null);
                 if (fs.index_binding) |name| bindRetAlias(aliases, allocator, name, null);
-                collectRetAliases(fs.body, params, bits, aliases, allocator);
+                try collectRetAliases(checker, fs.body, params, bits, aliases, allocator);
                 aliases.shrinkRetainingCapacity(mark);
             },
             .match_stmt => |m| for (m.arms) |arm| {
                 const mark = aliases.items.len;
                 if (arm.binding) |name| bindRetAlias(aliases, allocator, name, null);
-                collectRetAliases(arm.body, params, bits, aliases, allocator);
+                try collectRetAliases(checker, arm.body, params, bits, aliases, allocator);
                 aliases.shrinkRetainingCapacity(mark);
             },
             .comptime_for => |cf| {
                 const mark = aliases.items.len;
                 bindRetAlias(aliases, allocator, cf.binding, null);
-                collectRetAliases(cf.body, params, bits, aliases, allocator);
+                try collectRetAliases(checker, cf.body, params, bits, aliases, allocator);
                 aliases.shrinkRetainingCapacity(mark);
             },
-            .zone_block => |zb| collectRetAliasesScoped(zb.body, params, bits, aliases, allocator),
-            .unsafe_block => |b| collectRetAliasesScoped(b, params, bits, aliases, allocator),
-            .comptime_run => |b| collectRetAliasesScoped(b, params, bits, aliases, allocator),
+            .zone_block => |zb| try collectRetAliasesScoped(checker, zb.body, params, bits, aliases, allocator),
+            .unsafe_block => |b| try collectRetAliasesScoped(checker, b, params, bits, aliases, allocator),
+            .comptime_run => |b| try collectRetAliasesScoped(checker, b, params, bits, aliases, allocator),
             .comptime_if => |ci| {
-                collectRetAliasesScoped(ci.then_block, params, bits, aliases, allocator);
-                if (ci.else_block) |eb| collectRetAliasesScoped(eb, params, bits, aliases, allocator);
+                try collectRetAliasesScoped(checker, ci.then_block, params, bits, aliases, allocator);
+                if (ci.else_block) |eb| try collectRetAliasesScoped(checker, eb, params, bits, aliases, allocator);
             },
             else => {},
         }
@@ -6712,9 +6756,10 @@ const Checker = struct {
     /// to whoever passed it. Nothing from the callee's frame leaks out.
     ///
     /// Only `ret_aliases` is consulted. `all_params` means "the body could not
-    /// be summarised", which today is every function with parameters; treating
-    /// it as an alias here would flag every call outside the whitelist. It
-    /// stays unused until stage 2 can narrow it.
+    /// be summarised" — a recursion cycle, an extern, a function in another
+    /// module. Treating it as an alias here would flag every such call, so it
+    /// propagates nothing. `collectRetAliasesStmt` makes the same choice when
+    /// it forwards a call, keeping both sides in the under-reporting direction.
     fn zoneOwnerViaCallee(self: Checker, name: []const u8, args: []const ast.CallArg) ?ZoneOwner {
         const summary = self.getFnEffects(name) catch return null;
         const aliases = summary.ret_aliases;
