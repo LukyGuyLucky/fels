@@ -2305,7 +2305,7 @@ const Checker = struct {
     }
     
     /// Fill `summary` from `body` by a syntax-level walk: bit `i` is set when
-    /// the body returns something aliasing parameter `i` — the parameter
+    /// the body returns something aliasing parameter `i` â€” the parameter
     /// itself, its address (`&s[0]`, `&s.field`), a slice of it (`s[1..]`), a
     /// local bound to it, or the result of forwarding it through a call
     /// (`return wrap(s)`).
@@ -2326,7 +2326,7 @@ const Checker = struct {
     }
     
     /// One row of the local alias table: local `name` holds parameter `param`.
-    /// `param == null` is a tombstone — the name is bound but holds nothing from
+    /// `param == null` is a tombstone â€” the name is bound but holds nothing from
     /// a parameter, and it shadows any outer row of the same name.
     const RetAlias = struct { name: []const u8, param: ?usize };
 
@@ -2377,13 +2377,13 @@ const Checker = struct {
     }
 
     /// Syntax-level scan: set bit `i` when the body returns something aliasing
-    /// parameter `i` — the parameter itself, a local bound to it (`t := s;
+    /// parameter `i` â€” the parameter itself, a local bound to it (`t := s;
     /// return t;`), its address (`&s[0]`), a slice of it (`s[1..]`), or the
     /// result of forwarding it through a call (`return wrap(s)`).
     ///
     /// Deliberately syntactic. `getFnEffects` is lazy and may run before the
     /// callee's body has been checked, so no semantic query (`exprZoneOwner`,
-    /// `env.expr_types`) is valid here — parameter names and local bindings are
+    /// `env.expr_types`) is valid here â€” parameter names and local bindings are
     /// all we can trust. Bare `s[0]` and `s.field` stay clear: `s[0]` copies for
     /// `int[]` and aliases for `string[]`, and syntax alone cannot tell which.
     ///
@@ -2894,6 +2894,11 @@ const Checker = struct {
         // A closure passed down (a comparator, a callback) is not refused: a function value
         // cannot be a `borrow` parameter, so there would be no way to pass one at all.
         if (expected) |ty| if (ty == .fn_ptr) return;
+        // A field read off a borrowed value may be handed on: the bytes behind it live for
+        // the caller's borrow, and reading a scalar or a slice header out of them neither
+        // extends nor shortens that. Storing it into a field and returning that is still
+        // caught, because the store is checked on its own.
+        if (expr.kind == .field and owner.kind == .borrow) return;
         const source = if (owner.kind == .borrow) "borrowed value" else "zone-owned value";
         self.emitError(expr.span, "{s} from `{s}` can only be passed to a `borrow` parameter", .{ source, owner.name });
         return error.SemanticFailed;
@@ -2906,6 +2911,13 @@ const Checker = struct {
         const ty = expected orelse return;
         if (expr.kind != .string or !format_expand.hasBraces(expr.kind.string)) return;
         if (!self.isFormatTy(ty)) return;
+        // A format literal expands into a temporary that borrows its interpolation
+        // arguments. Handing it to a plain `Format` parameter lets the callee keep
+        // it past those arguments' lifetime; only `borrow Format` may receive one.
+        if (ty != .borrow) {
+            self.emitError(expr.span, "a format literal can only be passed to a `borrow Format` parameter", .{});
+            return error.SemanticFailed;
+        }
         if (self.tolerant) {
             self.env.format_literals.put(self.allocator, expr.id, {}) catch {};
             return;
@@ -2934,7 +2946,7 @@ const Checker = struct {
     fn checkModule(self: *Checker, module: ast.Module) SemanticError!void {
         self.module_items = module.items;
         // Pass 1: index function bodies so effect inference can chase callees.
-        // Iterate by pointer — `&item.function` on a by-value loop variable
+        // Iterate by pointer â€” `&item.function` on a by-value loop variable
         // would be a dangling stack address.
         for (module.items) |*item| switch (item.*) {
             .function => |*decl| try self.effects.decls.put(decl.name, decl),
@@ -4133,7 +4145,10 @@ const Checker = struct {
                     // belongs to the caller, who handed it in. The alias travels back
                     // through the call-site summary (`ret_aliases`), so the escape is
                     // caught where the value finally lands, not at this boundary.
-                    if (!(owner.kind == .borrow and self.isCurrentParam(owner.name))) {
+                    const forwarded = owner.kind == .borrow and self.isCurrentParam(owner.name) and
+                        self.current_return_ty == .borrow and
+                        value.kind == .ident and std.mem.eql(u8, value.kind.ident, owner.name);
+                    if (!forwarded) {
                         const source = if (owner.kind == .borrow) "borrowed value" else "zone-owned value";
                         self.emitError(ret.span, "{s} from `{s}` cannot be returned", .{ source, owner.name });
                         return error.SemanticFailed;
@@ -6645,7 +6660,10 @@ const Checker = struct {
             .nil_coalesce => |coalesce| self.exprZoneOwner(coalesce.value.*) orelse self.exprZoneOwner(coalesce.default.*),
             .unary => |unary| self.exprZoneOwner(unary.expr.*),
             .binary => |binary| self.exprZoneOwner(binary.left.*) orelse self.exprZoneOwner(binary.right.*),
-            .field => |field| if (std.mem.eql(u8, field.name, "len")) null else self.exprZoneOwner(field.base.*),
+           .field => |field| blk: {
+                if (std.mem.eql(u8, field.name, "len")) break :blk null;
+                break :blk self.exprZoneOwner(field.base.*);
+            },
             .index => |index| self.exprZoneOwner(index.base.*),
             .slice => |slice| self.exprZoneOwner(slice.base.*),
             .try_expr => |try_expr| self.exprZoneOwner(try_expr.value.*),
@@ -6769,7 +6787,7 @@ const Checker = struct {
     /// to whoever passed it. Nothing from the callee's frame leaks out.
     ///
     /// Only `ret_aliases` is consulted. `all_params` means "the body could not
-    /// be summarised" — a recursion cycle, an extern, a function in another
+    /// be summarised" â€” a recursion cycle, an extern, a function in another
     /// module. Treating it as an alias here would flag every such call, so it
     /// propagates nothing. `collectRetAliasesStmt` makes the same choice when
     /// it forwards a call, keeping both sides in the under-reporting direction.
@@ -6784,7 +6802,7 @@ const Checker = struct {
                 .named => |n| n.value,
             };
             if (self.exprZoneOwner(value)) |owner| return owner;
-            // `helper(&z)`: a zone handle has no owner-table entry of its own —
+            // `helper(&z)`: a zone handle has no owner-table entry of its own â€”
             // the alloc-method branch reaches zones by name, not through the
             // table. Peel the address so `&z` still maps back to `z`.
             if (value.kind == .unary) {
@@ -7000,6 +7018,7 @@ const Checker = struct {
                 .positional => |e| e,
                 .named => |n| n.value,
             };
+            try self.noteFormatLiteral(arg_expr, expected);
             // UFCS auto-ref: the receiver (first value param) passed by value to a
             // `*Self` method is lowered as `&recv`.
             if (is_method and !param.is_type_param and !receiver_seen) {
@@ -8714,8 +8733,9 @@ const Checker = struct {
     /// The `Format` of the prelude (`ast_prelude.format_source`), not a type of that name the
     /// program declares.
     pub fn isFormatTy(self: *Checker, ty: Ty) bool {
-        return isFormatSym(self.symbols, ty);
-    }
+    const bare = if (ty == .borrow) ty.borrow.* else ty;
+    return isFormatSym(self.symbols, bare);
+}
 
     /// The type of `left op right` for an arithmetic or bitwise operator: the operands' type,
     /// the wider one when one holds every value of the other, the typed one next to a literal.

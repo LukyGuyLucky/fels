@@ -325,22 +325,22 @@ pub write_hex_u64_full :: fn(self: *Writer, value: u64) -> usize ! IoError {
 
 // printing; spec: [[fill]align][0][width][.precision][x|X|b|o|?], width in bytes
 
-pub print :: fn(f: Format) -> usize ! IoError {
+pub print :: fn(f: borrow Format) -> usize ! IoError {
     out := stdout();
     return (&out).write_fmt(f)?;
 }
 
-pub println :: fn(f: Format) -> usize ! IoError {
+pub println :: fn(f: borrow Format) -> usize ! IoError {
     out := stdout();
     return (&out).write_fmt_line(f)?;
 }
 
-pub eprint :: fn(f: Format) -> usize ! IoError {
+pub eprint :: fn(f: borrow Format) -> usize ! IoError {
     out := stderr();
     return (&out).write_fmt(f)?;
 }
 
-pub eprintln :: fn(f: Format) -> usize ! IoError {
+pub eprintln :: fn(f: borrow Format) -> usize ! IoError {
     out := stderr();
     return (&out).write_fmt_line(f)?;
 }
@@ -382,12 +382,12 @@ pub eprint_i64 :: fn(value: i64) -> usize ! IoError {
 }
 
 /// write `f` through a 512-byte buffer, so a line is one write
-pub write_fmt :: fn(self: *Writer, f: Format) -> usize ! IoError {
+pub write_fmt :: fn(self: *Writer, f: borrow Format) -> usize ! IoError {
     return write_format(self, f, false)?;
 }
 
 /// write_fmt + newline
-pub write_fmt_line :: fn(self: *Writer, f: Format) -> usize ! IoError {
+pub write_fmt_line :: fn(self: *Writer, f: borrow Format) -> usize ! IoError {
     return write_format(self, f, true)?;
 }
 
@@ -398,7 +398,7 @@ FmtSink :: struct {
     len: usize,
 }
 
-write_format :: fn(w: *Writer, f: Format, newline: bool) -> usize ! IoError {
+write_format :: fn(w: *Writer, f: borrow Format, newline: bool) -> usize ! IoError {
     space: [512]u8 = .{};
     sink: FmtSink = .{ w, space[0..512], 0 };
     ctx := unsafe ((&sink) as *void);

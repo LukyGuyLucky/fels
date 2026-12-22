@@ -35,22 +35,22 @@ pub Logger :: struct {
     /// would level `l` be written
     pub enabled :: fn(self: *Self, l: Level) -> bool { return level_rank(l) >= level_rank(self.min); }
 
-    pub log :: fn(self: *Self, l: Level, f: Format) {
+    pub log :: fn(self: *Self, l: Level, f: borrow Format) {
         if !self.enabled(l) { return; }
         write_line(self.w, l, self.scope, f);
     }
 
-    pub debug :: fn(self: *Self, f: Format) { self.log(.debug, f); }
-    pub info :: fn(self: *Self, f: Format) { self.log(.info, f); }
-    pub warn :: fn(self: *Self, f: Format) { self.log(.warn, f); }
-    pub error :: fn(self: *Self, f: Format) { self.log(.error, f); }
+    pub debug :: fn(self: *Self, f: borrow Format) { self.log(.debug, f); }
+    pub info :: fn(self: *Self, f: borrow Format) { self.log(.info, f); }
+    pub warn :: fn(self: *Self, f: borrow Format) { self.log(.warn, f); }
+    pub error :: fn(self: *Self, f: borrow Format) { self.log(.error, f); }
 
     /// write `l` and above from now on
     pub set_level :: fn(self: *Self, l: Level) { self.min = l; }
 }
 
 /// `[level] scope: message` + newline; a failed write is dropped
-write_line :: fn(w: *Writer, l: Level, scope: []const u8, f: Format) {
+write_line :: fn(w: *Writer, l: Level, scope: []const u8, f: borrow Format) {
     put(w, "[");
     put(w, level_name(l));
     put(w, "] ");
@@ -81,13 +81,13 @@ pub set_level :: fn(l: Level) { LEVEL = l; }
 /// current global level
 pub level :: fn() -> Level { return LEVEL; }
 
-global_log :: fn(l: Level, f: Format) {
+global_log :: fn(l: Level, f: borrow Format) {
     if level_rank(l) < level_rank(LEVEL) { return; }
     out := io::stderr();
     write_line(&out, l, "", f);
 }
 
-pub debug :: fn(f: Format) { global_log(.debug, f); }
-pub info :: fn(f: Format) { global_log(.info, f); }
-pub warn :: fn(f: Format) { global_log(.warn, f); }
-pub error :: fn(f: Format) { global_log(.error, f); }
+pub debug :: fn(f: borrow Format) { global_log(.debug, f); }
+pub info :: fn(f: borrow Format) { global_log(.info, f); }
+pub warn :: fn(f: borrow Format) { global_log(.warn, f); }
+pub error :: fn(f: borrow Format) { global_log(.error, f); }

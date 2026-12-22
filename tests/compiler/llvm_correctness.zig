@@ -889,7 +889,7 @@ test "LLVM: a format's closure env in a loop is allocated in the entry block" {
     defer arena.deinit();
     const a = arena.allocator();
     const src =
-        \\sink :: fn(f: Format) {}
+        \\sink :: fn(f: borrow Format) {}
         \\main :: fn() -> i32 {
         \\    n := 0u32;
         \\    while n < 300000u32 {

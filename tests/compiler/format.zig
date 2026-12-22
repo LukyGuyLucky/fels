@@ -211,7 +211,7 @@ test "format: braces of the text, text passed on as it is, and a Format of the p
     defer arena.deinit();
     const out = try printed(arena.allocator(),
         \\#import std.io;
-        \\log :: fn(level: u8, f: Format) {
+        \\log :: fn(level: u8, f: borrow Format) {
         \\    if level < 2 { return; }
         \\    io::println(f) catch e {};
         \\}
@@ -412,4 +412,34 @@ test "a lambda that captures an optional tests its flag" {
         \\}
     , "capture_optional");
     try std.testing.expectEqualStrings("none\n", out);
+}
+
+test "format: a format literal pushed into a Vec(Format) is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try refused(arena.allocator(),
+        \\#import std.heap.{ Arena };
+        \\#import std.vec as vec;
+        \\fill :: fn(a: *Arena, probe: borrow Format) {
+        \\    v := vec::make(Format, a);
+        \\    n := 3;
+        \\    v.push("x = {n}");
+        \\}
+        \\main :: fn() -> i32 { return 0; }
+    , "fmt_vec_push_bad");
+}
+
+test "format: a plain string pushed into a Vec(Format) is accepted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const out = try printed(arena.allocator(),
+        \\#import std.heap.{ Arena };
+        \\#import std.vec as vec;
+        \\fill :: fn(a: *Arena, probe: borrow Format) {
+        \\    v := vec::make(Format, a);
+        \\    v.push("x = 3");
+        \\}
+        \\main :: fn() -> i32 { return 0; }
+    , "fmt_vec_push_ok");
+    try std.testing.expectEqualStrings("", out);
 }
