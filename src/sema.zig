@@ -1724,7 +1724,7 @@ fn intInfo(ty: Ty) ?IntInfo {
 /// neither holds the other (`i32 + u32`, an integer and a float).
 /// Whether a compound assignment's operator has a meaning for `ty`, matching
 /// the binary operators exactly: `+`/`-`/`*`/`/`/`%` reach numbers, the
-/// bitwise and shift ones integers. A pointer is in neither set — `p + 1` is
+/// bitwise and shift ones integers. A pointer is in neither set ï¿½ `p + 1` is
 /// rejected too, so `p += 1` must be as well. A type that is not resolved yet
 /// is let through: the instantiation is checked where it becomes concrete.
 fn compoundOpAllows(ty: Ty, op: ast.AssignOp) bool {
@@ -3874,7 +3874,10 @@ const Checker = struct {
         self.in_spawns_fn = hasAttr(decl.attrs, "spawns");
         const saved_is_test = self.current_is_test;
         defer self.current_is_test = saved_is_test;
-        self.current_is_test = hasAttr(decl.attrs, "test");
+        // The generated test runner's case functions call the `#test` functions of the
+	// file: they are test context, though they carry no `#test` attribute themselves.
+	self.current_is_test = hasAttr(decl.attrs, "test") or
+	    std.mem.startsWith(u8, decl.name, "__fels_test_case_");
         self.capturing_locals.clearRetainingCapacity();
         self.current_has_arena_param = false;
         try self.pushScope();
@@ -5844,11 +5847,13 @@ const Checker = struct {
         };
     }
 
-   /// Whether `name` names a `#test` function. Reads `effects.decls`, the module's
-    /// function declarations by name — the symbol table carries no attributes.
-    fn isTestFnName(self: *Checker, name: []const u8) bool {
-        const decl = self.effects.decls.get(name) orelse return false;
-        return hasAttr(decl.attrs, "test");
+   /// Whether `id` names a `#test` function. Reads `effects.decls`, the module's
+    /// function declarations by name ï¿½ the symbol table carries no attributes.
+    fn isTestFn(self: *Checker, id: SymbolId) bool {
+        const sym = self.symbols.symbol(id);
+        const decl = self.effects.decls.get(sym.name) orelse return false;
+        if (!hasAttr(decl.attrs, "test")) return false;
+        return std.mem.eql(u8, decl.file_name, sym.file_name);
     }
 
     fn inferDirectCall(self: *Checker, id: SymbolId, name: []const u8, sig: FnSig, call: ast.CallExpr) SemanticError!Ty {
@@ -5860,8 +5865,7 @@ const Checker = struct {
     /// when the method takes a `*Self`/`*const Self` and the receiver is a value
     /// lvalue (recorded in `receiver_auto_addr` for IR to lower as `&recv`).
     fn inferDirectCallImpl(self: *Checker, id: SymbolId, name: []const u8, sig: FnSig, call: ast.CallExpr, is_method: bool) SemanticError!Ty {
-        _ = id;
-        if (!self.current_is_test and self.isTestFnName(name)) {
+        if (!self.current_is_test and self.isTestFn(id)) {
             self.emitError(call.callee.span, "`{s}` is a `#test` function; only another `#test` function may call it", .{name});
             return error.SemanticFailed;
         }
