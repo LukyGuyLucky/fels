@@ -176,6 +176,19 @@ test "return type mismatch fails semantic checking" {
     try std.testing.expectError(error.SemanticFailed, fels.compile(arena.allocator(), "bad_return.fels", bad));
 }
 
+test "a write through a many-pointer to const is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const bad =
+        \\write :: fn(p: [*]const u32) {
+        \\    p[0] = 1;
+        \\}
+    ;
+
+    try std.testing.expectError(error.SemanticFailed, fels.compile(arena.allocator(), "write_through_many_const_ptr.fels", bad));
+}
+
 test "ir validation rejects missing branch targets" {
     const invalid = fels.IrModule{
         .file_name = "invalid.fels",

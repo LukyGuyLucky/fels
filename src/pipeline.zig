@@ -1694,8 +1694,8 @@ fn appendCustomFormats(allocator: std.mem.Allocator, src: *std.ArrayList(u8), us
         const type_name = decl.name[0 .. decl.name.len - ".format".len];
         if (std.mem.indexOfScalar(u8, type_name, '.') != null or decl.params.len != 2) continue;
         const second = decl.params[1].ty;
-        if (second != .pointer or !typeRefNames(second, "Formatter")) continue;
-        const by_pointer = decl.params[0].ty == .pointer;
+        if ((second != .pointer and second != .many_pointer) or !typeRefNames(second, "Formatter")) continue;
+        const by_pointer = decl.params[0].ty == .pointer or decl.params[0].ty == .many_pointer;
         if (by_pointer) {
             try appendFmt(src, allocator, "    if id == core::type_id({s}) {{ unsafe {{ (data as *{s}).format(f); }} return true; }}\n", .{ type_name, type_name });
         } else {

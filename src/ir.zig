@@ -3049,7 +3049,7 @@ const FunctionLowerer = struct {
     fn callItems(self: *FunctionLowerer, iter: ast.Expr, sym: sema.SymbolId, slice_ty: IrType) LowerError!Value {
         const sig = self.types.fn_sigs.get(sym) orelse return error.LoweringFailed;
         const link = self.types.generic_call_insts.get(iter.id) orelse self.symbols.symbol(sym).link_name;
-        const by_ptr = sig.params.len > 0 and (sig.params[0].ty == .pointer or sig.params[0].ty == .const_ptr);
+        const by_ptr = sig.params.len > 0 and (sig.params[0].ty == .pointer or sig.params[0].ty == .const_ptr or sig.params[0].ty == .many_ptr or sig.params[0].ty == .many_const_ptr);
         const recv: Value = if (!by_ptr) try self.lowerExpr(iter) else switch (iter.kind) {
             .ident, .field, .index => try self.lowerLValueAddress(iter),
             else => blk: {
@@ -6947,11 +6947,14 @@ fn lowerType(allocator: std.mem.Allocator, ty: ast.TypeRef) !IrType {
 fn appendSemaTyMangle(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), ty: sema.Ty, symbols: sema.SymbolTable) !void {
     switch (ty) {
         .named => |id| try buf.appendSlice(allocator, symbols.symbol(id).link_name),
-        .pointer => |inner| {
+        // `[*]T` mangles to the same prefix as `*T`: these strings become link
+        // names, and a distinct prefix would rename every symbol mentioning a
+        // `[*]T`. Split them only when the stepping rules actually differ.
+        .pointer, .many_ptr => |inner| {
             try buf.appendSlice(allocator, "ptr_");
             try appendSemaTyMangle(allocator, buf, inner.*, symbols);
         },
-        .const_ptr => |inner| {
+        .const_ptr, .many_const_ptr => |inner| {
             try buf.appendSlice(allocator, "cptr_");
             try appendSemaTyMangle(allocator, buf, inner.*, symbols);
         },
@@ -7302,7 +7305,7 @@ fn lowerSemaType(allocator: std.mem.Allocator, ty: sema.Ty, symbols: sema.Symbol
         .void => .void,
         .usize => .usize,
         .isize => .isize,
-        .pointer, .const_ptr => |inner| .{ .ptr = try boxType(allocator, try lowerSemaType(allocator, inner.*, symbols)) },
+        .pointer, .const_ptr, .many_ptr, .many_const_ptr => |inner| .{ .ptr = try boxType(allocator, try lowerSemaType(allocator, inner.*, symbols)) },
         .optional => |inner| .{ .optional = try boxType(allocator, try lowerSemaType(allocator, inner.*, symbols)) },
         .slice, .const_slice => |inner| .{ .slice = try boxType(allocator, try lowerSemaType(allocator, inner.*, symbols)) },
         .borrow => |inner| try lowerSemaType(allocator, inner.*, symbols),
@@ -7339,7 +7342,7 @@ fn lowerSemaType(allocator: std.mem.Allocator, ty: sema.Ty, symbols: sema.Symbol
 
 fn lowerSemaTypeWithEnv(allocator: std.mem.Allocator, ty: sema.Ty, types: sema.TypeEnv, symbols: sema.SymbolTable) !IrType {
     const ptr_inner: ?*const sema.Ty = switch (ty) {
-        .pointer, .const_ptr => |inner| inner,
+        .pointer, .const_ptr, .many_ptr, .many_const_ptr => |inner| inner,
         else => null,
     };
     if (ptr_inner) |inner| {
@@ -7372,7 +7375,7 @@ fn structPointee(ty: IrType) ?[]const u8 {
 
 fn concretePointerName(ty: sema.Ty, symbols: sema.SymbolTable) ?[]const u8 {
     return switch (ty) {
-        .pointer, .const_ptr => |inner| switch (inner.*) {
+        .pointer, .const_ptr, .many_ptr, .many_const_ptr => |inner| switch (inner.*) {
             .named => |id| symbols.symbol(id).link_name,
             else => null,
         },

@@ -321,8 +321,13 @@ pub const Ty = union(enum) {
     args,
     thread_pool,
     zone,
-    pointer: *const Ty, // *T  â€” mutable pointer
-    const_ptr: *const Ty, // *const T â€” read-only pointer
+    pointer: *const Ty, // *T  — mutable pointer
+    const_ptr: *const Ty, // *const T — read-only pointer
+    /// `[*]T` — a pointer to a run of `T`, what a C array decays to. The
+    /// length is not carried; unlike `*T` it may be stepped with `+ n`.
+    many_ptr: *const Ty,
+    /// `[*]const T` — a pointer to a read-only run of `T`.
+    many_const_ptr: *const Ty,
     optional: *const Ty,
     small_int: SmallInt, // u1â€“u7, i1â€“i7
     slice: *const Ty,
@@ -2130,6 +2135,8 @@ const Checker = struct {
             .error_ty => "error",
             .unknown => "unknown",
             .optional => |inner| std.fmt.allocPrint(self.allocator, "?{s}", .{self.formatTy(inner.*)}) catch "?T",
+            .many_ptr => |inner| std.fmt.allocPrint(self.allocator, "[*]{s}", .{self.formatTy(inner.*)}) catch "[*]T",
+            .many_const_ptr => |inner| std.fmt.allocPrint(self.allocator, "[*]const {s}", .{self.formatTy(inner.*)}) catch "[*]const T",
             .pointer => |inner| std.fmt.allocPrint(self.allocator, "*{s}", .{self.formatTy(inner.*)}) catch "*T",
             .const_ptr => |inner| std.fmt.allocPrint(self.allocator, "*const {s}", .{self.formatTy(inner.*)}) catch "*const T",
             .const_slice => |inner| std.fmt.allocPrint(self.allocator, "[]const {s}", .{self.formatTy(inner.*)}) catch "[]const T",
@@ -2815,7 +2822,7 @@ const Checker = struct {
             return error.SemanticFailed;
         }
         const frame_ok = params.len >= 1 and params.len <= 2 and !params[0].is_type_param and
-            (params[0].ty == .pointer or params[0].ty == .const_ptr);
+            (params[0].ty == .pointer or params[0].ty == .const_ptr or params[0].ty == .many_ptr or params[0].ty == .many_const_ptr);
         const code_ok = params.len < 2 or params[1].ty == .u64;
         if (!frame_ok or !code_ok or ret != .void or err_ty != null or decl.type_params.len != 0) {
             self.emitError(decl.span, "an `#interrupt` function takes the frame the cpu pushes, and for some exceptions the error code: `fn(frame: *const x86::InterruptFrame)` or `fn(frame: *const x86::InterruptFrame, code: u64)`, returning nothing", .{});
@@ -4369,7 +4376,7 @@ const Checker = struct {
                         // `for x in it` then loops as `while it.next() |x|`.
                         if (self.resolveExtensionMethod("next", iter_ty)) |m| {
                             if (m.sig.return_ty == .optional and m.sig.params.len >= 1 and
-                                (m.sig.params[0].ty == .pointer))
+                                (m.sig.params[0].ty == .pointer or m.sig.params[0].ty == .many_ptr))
                             {
                                 if (for_stmt.by_ref) {
                                     self.emitError(for_stmt.iter.span, "`for &x in â€¦` is not supported over an iterator (next returns a value)", .{});
@@ -5101,7 +5108,7 @@ const Checker = struct {
                 break :blk switch (base_ty) {
                     .array => |array| array.elem.*,
                     .slice, .const_slice => |inner| inner.*,
-                    .pointer, .const_ptr => |inner| inner.*,
+                    .pointer, .const_ptr, .many_ptr, .many_const_ptr => |inner| inner.*,
                     .unknown => .unknown,
                     else => {
                         self.emitError(index.base.span, "cannot index into value of type `{s}`", .{self.formatTy(base_ty)});
@@ -7988,7 +7995,7 @@ const Checker = struct {
             },
             .many_pointer => |ptr| {
                 const inner = try self.typeFromRef(ptr.inner.*);
-                return if (ptr.is_const) try self.constPtrTo(inner) else try self.ptrTo(inner);
+                return if (ptr.is_const) try self.manyConstPtrTo(inner) else try self.manyPtrTo(inner);
             },
             .optional => |optional| return try self.optionalOf(try self.typeFromRef(optional.inner.*)),
             .slice => |slice| {
@@ -8627,6 +8634,14 @@ const Checker = struct {
         return .{ .const_ptr = try self.boxTy(ty) };
     }
 
+    fn manyPtrTo(self: *Checker, ty: Ty) !Ty {
+        return .{ .many_ptr = try self.boxTy(ty) };
+    }
+
+    fn manyConstPtrTo(self: *Checker, ty: Ty) !Ty {
+        return .{ .many_const_ptr = try self.boxTy(ty) };
+    }
+
     /// Walk a field/index/deref chain to the variable it ultimately mutates,
     /// e.g. `list.data` -> `list`, `buf[i]` -> `buf`, `(*p).x` -> `p`. Returns
     /// null when the target is not rooted in a plain variable.
@@ -8649,11 +8664,12 @@ const Checker = struct {
             .unary => |u| blk: {
                 if (u.op != .deref) break :blk null;
                 const ty = self.inferExpr(u.expr.*) catch break :blk null;
-                break :blk if (ty == .const_ptr) "a `*const` pointer" else null;
+                break :blk if (ty == .const_ptr) "a `*const` pointer" else if (ty == .many_const_ptr) "a `[*]const` pointer" else null;
             },
             .field => |f| blk: {
                 const base_ty = self.inferExpr(f.base.*) catch break :blk null;
                 if (base_ty == .const_ptr) break :blk "a `*const` pointer";
+                if (base_ty == .many_const_ptr) break :blk "a `[*]const` pointer";
                 if (isPointerTy(base_ty)) break :blk null;
                 break :blk self.readOnlyReason(f.base.*);
             },
@@ -8662,7 +8678,8 @@ const Checker = struct {
                 break :blk switch (base_ty) {
                     .const_slice => "a `[]const` slice",
                     .const_ptr => "a `*const` pointer",
-                    .slice, .pointer => null,
+                    .many_const_ptr => "a `[*]const` pointer",
+                    .slice, .pointer, .many_ptr => null,
                     else => self.readOnlyReason(i.base.*),
                 };
             },
@@ -8747,7 +8764,7 @@ const Checker = struct {
                 if (u.op != .deref) return;
                 const ptr_ty = try self.inferExpr(u.expr.*);
                 if (ptr_ty == .const_ptr) {
-                    self.emitError(target.span, "cannot assign through `*const` pointer", .{});
+                    self.emitError(target.span, "cannot assign to field through `*const` pointer", .{});
                     return error.SemanticFailed;
                 }
             },
@@ -8813,11 +8830,21 @@ const Checker = struct {
     const bare = if (ty == .borrow) ty.borrow.* else ty;
     return isFormatSym(self.symbols, bare);
 }
-
+    fn isSteppable(ty: Ty) bool {
+    return switch (ty) {
+        .pointer, .const_ptr, .many_ptr, .many_const_ptr => true,
+        else => false,
+    };
+}
     /// The type of `left op right` for an arithmetic or bitwise operator: the operands' type,
     /// the wider one when one holds every value of the other, the typed one next to a literal.
     /// Two types neither of which holds the other are an error: a value could be lost.
     fn operandsType(self: *Checker, left: Ty, right: Ty, op_sym: []const u8, span: Span) SemanticError!Ty {
+        // A pointer and an integer reach the shortcut below as "not a number"
+        // and come back as `left` — `p + 1` yields `*T`, `1 + p` yields `i32`.
+        // Handle the pair here so both orders agree.
+        if (isSteppable(left) and right.isInteger()) return left;
+        if (left.isInteger() and isSteppable(right)) return right;
         if (sameTy(left, right) or intInfo(left) == null and !isPlainFloat(left) or intInfo(right) == null and !isPlainFloat(right)) return left;
         if (widerNumber(left, right)) |w| return w;
         try self.refuseIntFloatMix(left, right, op_sym, span);
@@ -8856,9 +8883,27 @@ const Checker = struct {
         if (expected == .int_lit and actual.isInteger()) return true;
         if (actual == .float_lit and expected.isFloat()) return true;
         if (expected == .float_lit and actual.isFloat()) return true;
-        // *T is implicitly usable as *const T (const promotion).
+       // *T is implicitly usable as *const T (const promotion).
         if (actual == .pointer and expected == .const_ptr)
             return sameTy(actual.pointer.*, expected.const_ptr.*);
+        // `[*]T` and `*T` are separate types now, but the stepping rules have
+        // not split yet: every assignment between the four spellings keeps
+        // working, in both directions, as it did when they were one tag.
+        if (actual == .many_ptr and expected == .pointer)
+            return sameTy(actual.many_ptr.*, expected.pointer.*);
+        if (actual == .pointer and expected == .many_ptr)
+            return sameTy(actual.pointer.*, expected.many_ptr.*);
+        if (actual == .many_const_ptr and expected == .const_ptr)
+            return sameTy(actual.many_const_ptr.*, expected.const_ptr.*);
+        if (actual == .const_ptr and expected == .many_const_ptr)
+            return sameTy(actual.const_ptr.*, expected.many_const_ptr.*);
+        // Const promotion across the four spellings.
+        if (actual == .many_ptr and expected == .many_const_ptr)
+            return sameTy(actual.many_ptr.*, expected.many_const_ptr.*);
+        if (actual == .many_ptr and expected == .const_ptr)
+            return sameTy(actual.many_ptr.*, expected.const_ptr.*);
+        if (actual == .pointer and expected == .many_const_ptr)
+            return sameTy(actual.pointer.*, expected.many_const_ptr.*);
         // A sub-byte value is usable as any integer that holds all of its values (a `u3` as a
         // `u8`): it is kept in a byte as one.
         if (actual == .small_int and intInfo(expected) != null)
@@ -8867,7 +8912,7 @@ const Checker = struct {
         if (actual == .slice and expected == .const_slice)
             return sameTy(actual.slice.*, expected.const_slice.*);
         if (actual == .null_ptr) return switch (expected) {
-            .pointer, .const_ptr, .slice, .const_slice, .named, .optional => true,
+            .pointer, .const_ptr, .many_ptr, .many_const_ptr, .slice, .const_slice, .named, .optional => true,
             else => false,
         };
         if (actual == .error_ty and self.isErrorType(expected)) return true;
@@ -9405,7 +9450,7 @@ fn substituteInterfaceSelf(checker: *Checker, ty: Ty, interface_id: SymbolId, co
 }
 
 fn isPointerTy(ty: Ty) bool {
-    return ty == .pointer or ty == .const_ptr;
+    return ty == .pointer or ty == .const_ptr or ty == .many_ptr or ty == .many_const_ptr;
 }
 
 fn blockDefinitelyReturns(self: *Checker, block: ast.Block) bool {
@@ -9593,6 +9638,8 @@ fn sameTy(a: Ty, b: Ty) bool {
     return switch (a) {
         .pointer => |pa| sameTy(pa.*, b.pointer.*),
         .const_ptr => |pa| sameTy(pa.*, b.const_ptr.*),
+        .many_ptr => |pa| sameTy(pa.*, b.many_ptr.*),
+        .many_const_ptr => |pa| sameTy(pa.*, b.many_const_ptr.*),
         .optional => |oa| sameTy(oa.*, b.optional.*),
         .slice => |sa| sameTy(sa.*, b.slice.*),
         .const_slice => |sa| sameTy(sa.*, b.const_slice.*),
@@ -9609,7 +9656,7 @@ fn sameTy(a: Ty, b: Ty) bool {
 fn tyCanCarryZoneOwner(ty: Ty) bool {
     return switch (ty) {
         // (a function value too: a closure's environment may hold zone memory)
-        .pointer, .const_ptr, .slice, .const_slice, .borrow, .optional, .fallible, .named, .fn_ptr, .unknown => true,
+        .pointer, .const_ptr, .many_ptr, .many_const_ptr, .slice, .const_slice, .borrow, .optional, .fallible, .named, .fn_ptr, .unknown => true,
         else => false,
     };
 }
@@ -9617,7 +9664,7 @@ fn tyCanCarryZoneOwner(ty: Ty) bool {
 fn containsBorrow(ty: Ty) bool {
     return switch (ty) {
         .borrow => true,
-        .pointer, .const_ptr, .optional, .slice, .const_slice => |inner| containsBorrow(inner.*),
+        .pointer, .const_ptr, .many_ptr, .many_const_ptr, .optional, .slice, .const_slice => |inner| containsBorrow(inner.*),
         .array => |array| containsBorrow(array.elem.*),
         .fallible => |fallible| containsBorrow(fallible.ok.*) or containsBorrow(fallible.err.*),
         else => false,
@@ -10098,7 +10145,7 @@ fn varargType(ty: Ty, value: UntypedIntLit) ?Ty {
         .float_lit, .f32, .f64 => .f64,
         .bool, .i8, .i16, .u8, .u16, .byte, .small_int => .i32,
         .i32, .u32, .i64, .u64, .usize, .isize, .pointer, .const_ptr => ty,
-        .optional => |inner| if (inner.* == .pointer or inner.* == .const_ptr) ty else null,
+        .optional => |inner| if (inner.* == .pointer or inner.* == .const_ptr or inner.* == .many_ptr or inner.* == .many_const_ptr) ty else null,
         else => null,
     };
 }

@@ -1624,11 +1624,13 @@ fn renderTy(v: *const View, o: *Out, ty: Ty, hint: ?ast.TypeRef) void {
         .args => o.s("Args"),
         .thread_pool => o.s("ThreadPool"),
         .zone, .zone_handle => o.s("Zone"),
-        .pointer, .const_ptr => |inner| {
-            // `[*]T` is a pointer to the checker; the written type keeps the spelling.
-            const many = if (hint) |h| h == .many_pointer else false;
+        .pointer, .const_ptr, .many_ptr, .many_const_ptr => |inner| {
+            // `[*]T` is its own checker type now; the hint still covers the paths
+            // that fold it into `*T` (coercions, `operandsType`).
+            const many = ty == .many_ptr or ty == .many_const_ptr or
+                (if (hint) |h| h == .many_pointer else false);
             o.s(if (many) "[*]" else "*");
-            if (ty == .const_ptr) o.s("const ");
+            if (ty == .const_ptr or ty == .many_const_ptr) o.s("const ");
             renderTy(v, o, inner.*, refInner(hint));
         },
         .optional => |inner| {
