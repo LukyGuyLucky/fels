@@ -206,7 +206,7 @@ pub const LlvmDriverError = error{
 /// only say that the IR is malformed.
 pub fn checkCalls(file_name: []const u8, module: ir.IrModule) error{ LoweringFailed, OutOfMemory }!void {
     const call = try ir.unknownCall(module) orelse return;
-    std.debug.print("{s}: internal compiler error: `{s}` calls `{s}`, which is no function of the program\n", .{ file_name, call.caller, call.callee });
+    std.debug.print("{s}: internal compiler error: `{s}` calls `{s}`, which is no function\n", .{ file_name, call.caller, call.callee });
     return error.LoweringFailed;
 }
 

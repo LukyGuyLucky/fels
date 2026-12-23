@@ -1852,6 +1852,9 @@ const Checker = struct {
     /// The function being checked is `#spawns`: a closure parameter it passes on to another
     /// `#spawns` function was checked where it was called.
     in_spawns_fn: bool = false,
+    /// The function being checked is `#test`. A `#test` function runs under the comptime
+    /// test runner and never reaches codegen, so only another `#test` function may call it.
+    current_is_test: bool = false,
     /// While the target of an assignment is checked: a union field there is written, not read.
     writing_place: bool = false,
     /// Recursion guard for resolving (possibly cyclic) type aliases.
@@ -3836,6 +3839,9 @@ const Checker = struct {
         const saved_spawns = self.in_spawns_fn;
         defer self.in_spawns_fn = saved_spawns;
         self.in_spawns_fn = hasAttr(decl.attrs, "spawns");
+        const saved_is_test = self.current_is_test;
+        defer self.current_is_test = saved_is_test;
+        self.current_is_test = hasAttr(decl.attrs, "test");
         self.capturing_locals.clearRetainingCapacity();
         self.current_has_arena_param = false;
         try self.pushScope();
@@ -5795,6 +5801,13 @@ const Checker = struct {
         };
     }
 
+   /// Whether `name` names a `#test` function. Reads `effects.decls`, the module's
+    /// function declarations by name — the symbol table carries no attributes.
+    fn isTestFnName(self: *Checker, name: []const u8) bool {
+        const decl = self.effects.decls.get(name) orelse return false;
+        return hasAttr(decl.attrs, "test");
+    }
+
     fn inferDirectCall(self: *Checker, id: SymbolId, name: []const u8, sig: FnSig, call: ast.CallExpr) SemanticError!Ty {
         return self.inferDirectCallImpl(id, name, sig, call, false);
     }
@@ -5805,6 +5818,10 @@ const Checker = struct {
     /// lvalue (recorded in `receiver_auto_addr` for IR to lower as `&recv`).
     fn inferDirectCallImpl(self: *Checker, id: SymbolId, name: []const u8, sig: FnSig, call: ast.CallExpr, is_method: bool) SemanticError!Ty {
         _ = id;
+        if (!self.current_is_test and self.isTestFnName(name)) {
+            self.emitError(call.callee.span, "`{s}` is a `#test` function; only another `#test` function may call it", .{name});
+            return error.SemanticFailed;
+        }
         // Count only value params for arg matching
         var value_param_count: usize = 0;
         for (sig.params) |p| {
