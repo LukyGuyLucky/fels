@@ -2544,7 +2544,13 @@ const FunctionLowerer = struct {
                     // computing the output type is the type-eval's job, not this one.
                     return;
                 }
-                const value = try self.lowerExprAs(assign.value, self.exprType(assign.target));
+                const target_ty = self.exprType(assign.target);
+                // `p += n` / `p -= n`: the offset is an integer, not a value of `*T`.
+                const ptr_step = (assign.op == .add or assign.op == .sub) and target_ty == .ptr;
+                const value = if (ptr_step)
+                    try self.lowerExpr(assign.value)
+                else
+                    try self.lowerExprAs(assign.value, target_ty);
                 const bin_op = assignBinOp(assign.op);
                 switch (assign.target.kind) {
                     .ident => |name| {
@@ -4946,7 +4952,16 @@ const FunctionLowerer = struct {
     /// The new value of `target op= value`.
     fn assignArith(self: *FunctionLowerer, op: BinOp, current: Value, value: Value, target: ast.Expr, span: Span) LowerError!Value {
         if (self.subByteWidth(target)) |narrow| return self.narrowBinary(op, current, value, narrow, self.exprType(target), span);
-        return self.emitAt(self.exprType(target), .{ .binary = .{ .op = op, .lhs = current, .rhs = value } }, span);
+        const target_ty = self.exprType(target);
+        // `p += n` / `p -= n`: one step is one element, the address `&p[n]`.
+        if (target_ty == .ptr and (op == .add or op == .sub)) {
+            const idx = if (op == .sub)
+                try self.emit(.isize, .{ .unary = .{ .op = .neg, .value = value } })
+            else
+                value;
+            return self.emitAt(target_ty, .{ .index_addr = .{ .base = current, .index = idx } }, span);
+        }
+        return self.emitAt(target_ty, .{ .binary = .{ .op = op, .lhs = current, .rhs = value } }, span);
     }
 
     /// The type two numbers are compared in: null when they already have one (or one is no

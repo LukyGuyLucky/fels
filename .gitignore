@@ -36,3 +36,5 @@ test_out.txt
 *.bak
 # patch-test.ps1 leaves these beside the file it edits
 *.patchbak
+
+tmp/

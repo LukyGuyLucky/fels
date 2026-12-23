@@ -1718,15 +1718,12 @@ fn intInfo(ty: Ty) ?IntInfo {
     };
 }
 
-/// The type of `a op b` for two numbers of different plain types, when one of them holds every
-/// value of the other: the wider of the same signedness (`i32 + i64` is `i64`), a signed type
-/// wider than an unsigned one (`u8 + i32` is `i32`), `f64` for `f32` and `f64`. Null when
-/// neither holds the other (`i32 + u32`, an integer and a float).
 /// Whether a compound assignment's operator has a meaning for `ty`, matching
 /// the binary operators exactly: `+`/`-`/`*`/`/`/`%` reach numbers, the
-/// bitwise and shift ones integers. A pointer is in neither set � `p + 1` is
-/// rejected too, so `p += 1` must be as well. A type that is not resolved yet
-/// is let through: the instantiation is checked where it becomes concrete.
+/// bitwise and shift ones integers. `+` and `-` also reach pointers, where
+/// one step is one element: `p += 1` advances by `sizeof(T)` and the result
+/// stays a pointer. A type that is not resolved yet is let through: the
+/// instantiation is checked where it becomes concrete.
 fn compoundOpAllows(ty: Ty, op: ast.AssignOp) bool {
     switch (ty) {
         .unknown, .type_param, .float_lit, .generic_app => return true,
@@ -1734,7 +1731,11 @@ fn compoundOpAllows(ty: Ty, op: ast.AssignOp) bool {
     }
     return switch (op) {
         .assign => true,
-        .add, .sub, .mul, .div, .rem => ty.isNumeric(),
+        .add, .sub => switch (ty) {
+            .pointer, .const_ptr => true,
+            else => ty.isNumeric(),
+        },
+        .mul, .div, .rem => ty.isNumeric(),
         .bit_and, .bit_or, .bit_xor, .shl, .shr => ty.isInteger(),
     };
 }
@@ -1755,6 +1756,11 @@ fn compoundAssignText(op: ast.AssignOp) []const u8 {
     };
 }
 
+
+/// The type of `a op b` for two numbers of different plain types, when one of them holds every
+/// value of the other: the wider of the same signedness (`i32 + i64` is `i64`), a signed type
+/// wider than an unsigned one (`u8 + i32` is `i32`), `f64` for `f32` and `f64`. Null when
+/// neither holds the other (`i32 + u32`, an integer and a float).
 fn widerNumber(a: Ty, b: Ty) ?Ty {
     if (a == .f32 and b == .f64) return b;
     if (a == .f64 and b == .f32) return a;
@@ -4109,18 +4115,25 @@ const Checker = struct {
                 }
                 // (a shift amount is no value of the target's type)
                 if (self.infer.active and assign.op != .shl and assign.op != .shr) self.notePendingAssign(assign.target, assign.value, value_ty);
+                // `p += n` / `p -= n`: the offset is an integer, one step is one element.
+                // Not a value of the pointer's type, so it skips both the compatibility
+                // check and the literal-fits check below.
+                const ptr_step = (assign.op == .add or assign.op == .sub) and switch (target_ty) {
+                    .pointer, .const_ptr => value_ty.isInteger(),
+                    else => false,
+                };
                 // `total += small` with `total: u64` and `small: u32`: the operand widens into
                 // the target, as it would in `total + small`.
                 const widens = assign.op != .assign and assign.op != .shl and assign.op != .shr and
                     if (widerNumber(target_ty, value_ty)) |w| sameTy(w, target_ty) else false;
-                if (!widens and !try self.compatible(value_ty, target_ty)) {
+                if (!ptr_step and !widens and !try self.compatible(value_ty, target_ty)) {
                     self.emitErrorRich(assign.value.span, "type mismatch in assignment: expected `{s}`, found `{s}`", .{
                         self.formatTy(target_ty), self.formatTy(value_ty),
                     }, .{ .primary_label = std.fmt.allocPrint(self.allocator, "expected `{s}`", .{self.formatTy(target_ty)}) catch null });
                     return error.SemanticFailed;
                 }
                 // A shift amount is not a value of the target's type.
-                if (assign.op != .shl and assign.op != .shr) try self.requireIntLitFits(assign.value, target_ty);
+                if (assign.op != .shl and assign.op != .shr and !ptr_step) try self.requireIntLitFits(assign.value, target_ty);
                 if (self.exprZoneOwner(assign.value)) |owner| {
                     // A field or element of a local aggregate may hold a borrowed value: the local is
                     // then borrowed as the value is, as a literal holding it makes it (below).
