@@ -1722,6 +1722,39 @@ fn intInfo(ty: Ty) ?IntInfo {
 /// value of the other: the wider of the same signedness (`i32 + i64` is `i64`), a signed type
 /// wider than an unsigned one (`u8 + i32` is `i32`), `f64` for `f32` and `f64`. Null when
 /// neither holds the other (`i32 + u32`, an integer and a float).
+/// Whether a compound assignment's operator has a meaning for `ty`, matching
+/// the binary operators exactly: `+`/`-`/`*`/`/`/`%` reach numbers, the
+/// bitwise and shift ones integers. A pointer is in neither set — `p + 1` is
+/// rejected too, so `p += 1` must be as well. A type that is not resolved yet
+/// is let through: the instantiation is checked where it becomes concrete.
+fn compoundOpAllows(ty: Ty, op: ast.AssignOp) bool {
+    switch (ty) {
+        .unknown, .type_param, .float_lit, .generic_app => return true,
+        else => {},
+    }
+    return switch (op) {
+        .assign => true,
+        .add, .sub, .mul, .div, .rem => ty.isNumeric(),
+        .bit_and, .bit_or, .bit_xor, .shl, .shr => ty.isInteger(),
+    };
+}
+
+fn compoundAssignText(op: ast.AssignOp) []const u8 {
+    return switch (op) {
+        .assign => "=",
+        .add => "+=",
+        .sub => "-=",
+        .mul => "*=",
+        .div => "/=",
+        .rem => "%=",
+        .bit_and => "&=",
+        .bit_or => "|=",
+        .bit_xor => "^=",
+        .shl => "<<=",
+        .shr => ">>=",
+    };
+}
+
 fn widerNumber(a: Ty, b: Ty) ?Ty {
     if (a == .f32 and b == .f64) return b;
     if (a == .f64 and b == .f32) return a;
@@ -4061,6 +4094,16 @@ const Checker = struct {
                 if (try self.coerceEnumLiteral(assign.value, target_ty)) return;
                 try self.coerceLiteralFields(assign.value, target_ty);
                 const value_ty = try self.inferExpr(assign.value);
+                // `x += y` computes `x + y`, so the operator must exist for the
+                // target's type. Only the assignment itself is checked below;
+                // without this a struct's `+=` reaches the backend, which picks
+                // the integer path and fails LLVM verification.
+                if (!compoundOpAllows(target_ty, assign.op)) {
+                    self.emitError(assign.span, "`{s}` is not defined for `{s}`", .{
+                        compoundAssignText(assign.op), self.formatTy(target_ty),
+                    });
+                    return error.SemanticFailed;
+                }
                 // (a shift amount is no value of the target's type)
                 if (self.infer.active and assign.op != .shl and assign.op != .shr) self.notePendingAssign(assign.target, assign.value, value_ty);
                 // `total += small` with `total: u64` and `small: u32`: the operand widens into
