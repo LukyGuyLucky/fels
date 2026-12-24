@@ -5910,7 +5910,15 @@ const Checker = struct {
                 .positional => |e| e,
                 .named => |n| n.value,
             };
-            try self.checkNonEscapingArgument(arg_expr, param.ty);
+            // A method receiver is passed by address (`self: *T`): taking the
+            // address of a zone handle does not copy it, so `s.mark()`,
+            // `s.new(i32)` and `s.alloc_bytes(n)` stay legal. A by-value
+            // `self: T` would copy the handle and is still refused.
+            const receiver_by_ref = is_method and arg_i == 0 and switch (param.ty) {
+                .pointer, .const_ptr, .many_ptr, .many_const_ptr => true,
+                else => false,
+            };
+            if (!receiver_by_ref) try self.checkNonEscapingArgument(arg_expr, param.ty);
             // Bare enum literal `.variant` inferred against the expected enum param.
             if (try self.coerceEnumLiteral(arg_expr, param.ty)) {
                 arg_i += 1;
@@ -6727,12 +6735,26 @@ const Checker = struct {
         return error.SemanticFailed;
     }
 
+
+    /// The zone whose handle is `name`, if `name` names an active zone.
+	fn activeZoneOwner(self: Checker, name: []const u8) ?ZoneOwner {
+	    for (self.active_zones.items) |zone| {
+		if (std.mem.eql(u8, zone.name, name)) return .{
+		    .name = zone.name,
+		    .scope_depth = zone.scope_depth,
+		};
+	    }
+	    return null;
+	}
+
     fn exprZoneOwner(self: Checker, expr: ast.Expr) ?ZoneOwner {
         if (self.env.expr_types.get(expr.id)) |ty| {
             if (!tyCanCarryZoneOwner(ty)) return null;
         }
         return switch (expr.kind) {
-            .ident => |name| self.lookupZoneOwner(name) orelse self.closureZoneOwner(expr),
+            .ident => |name| self.lookupZoneOwner(name) orelse
+		    self.activeZoneOwner(name) orelse
+		    self.closureZoneOwner(expr),
             // Either branch may be the value (`keep = if ok { buf } else { other };`).
             .if_expr => |ie| self.exprZoneOwner(ie.then_value) orelse self.exprZoneOwner(ie.else_value),
             .match_expr => |me| blk: {
@@ -6742,7 +6764,12 @@ const Checker = struct {
             .unsafe_expr, .run_expr, .force_unwrap => |inner| self.exprZoneOwner(inner.*),
             .as_cast => |cast| self.exprZoneOwner(cast.value.*),
             .nil_coalesce => |coalesce| self.exprZoneOwner(coalesce.value.*) orelse self.exprZoneOwner(coalesce.default.*),
-            .unary => |unary| self.exprZoneOwner(unary.expr.*),
+            // `&x` points at `x`; it does not copy it. Taking the address of a
+            // zone handle is how a helper or a closure receives the one handle
+            // there is (`make_adder(&z, 5)`), so the address carries no owner.
+            // A pointer *into* zone memory (`p := z.new(i32)`) is already an
+            // owner by its own `.ident` binding, not by this branch.
+            .unary => |unary| if (unary.op == .address_of) null else self.exprZoneOwner(unary.expr.*),
             .binary => |binary| self.exprZoneOwner(binary.left.*) orelse self.exprZoneOwner(binary.right.*),
            .field => |field| blk: {
                 if (std.mem.eql(u8, field.name, "len")) break :blk null;
@@ -7065,7 +7092,11 @@ const Checker = struct {
                 .named => |named| named.value,
             };
             arg_i += 1;
-            try self.checkNonEscapingArgument(arg_expr, param.ty);
+            const receiver_by_ref = is_method and arg_i == firstValueArg(sig, given) + 1 and switch (param.ty) {
+                .pointer, .const_ptr, .many_ptr, .many_const_ptr => true,
+                else => false,
+            };
+            if (!receiver_by_ref) try self.checkNonEscapingArgument(arg_expr, param.ty);
             // A type argument is a TYPE expression (`i32`, `List(i32)`), not a value —
             // resolve it as a type so generic-struct instantiations (which parse as a call)
             // bind correctly.
@@ -9655,7 +9686,6 @@ fn sameTy(a: Ty, b: Ty) bool {
 
 fn tyCanCarryZoneOwner(ty: Ty) bool {
     return switch (ty) {
-        // (a function value too: a closure's environment may hold zone memory)
         .pointer, .const_ptr, .many_ptr, .many_const_ptr, .slice, .const_slice, .borrow, .optional, .fallible, .named, .fn_ptr, .unknown => true,
         else => false,
     };
