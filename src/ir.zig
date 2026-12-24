@@ -7864,10 +7864,10 @@ pub const ComptimeVm = struct {
         // `execute` enters the implicit root zone so aggregate `#run` exprs
         // (struct/enum/optional construction) have an arena to allocate in.
         const result = vm.execute(bc_fn) catch |err| {
-            // A comptime `@panic("…")` records its message via `halt_msg`; capture
+            // A comptime `@panic("�")` records its message via `halt_msg`; capture
             // it (dup before the VM is torn down) so the `#run` error shows it
             // instead of a generic "could not evaluate" message.
-            if (err == error.Trap) {
+            if (err == error.Trap and vm.halt_kind == .user_error) {
                 if (vm.compiler_error_msg) |m| self.hook_error = self.arena.allocator().dupe(u8, m) catch null;
             }
             return null;
@@ -7931,7 +7931,7 @@ pub const ComptimeVm = struct {
         vm.caps = capsForFile(self.current_file);
         defer vm.deinit();
         const result = vm.executeKeepZones(bc_fn) catch |err| {
-            if (err == error.Trap) {
+            if (err == error.Trap and vm.halt_kind == .user_error) {
                 if (vm.compiler_error_msg) |m| self.hook_error = a.dupe(u8, m) catch null;
             }
             return .failed;
@@ -7984,8 +7984,13 @@ pub const ComptimeVm = struct {
         vm.caps = capsForFile(self.current_file);
         defer vm.deinit();
         const result = vm.executeKeepZones(bc_fn) catch {
-            // A `compiler_error("...")` halt — carry the diagnostic out.
-            if (vm.compiler_error_msg) |m| self.hook_error = out_alloc.dupe(u8, m) catch null;
+            // Only a `compiler_error("...")` the hook itself raised is its
+            // diagnostic. A construct the VM cannot run is the compiler's
+            // limitation: leave `hook_error` unset so the caller reports it as a
+            // VM failure, not as the hook's own message.
+            if (vm.halt_kind == .user_error) {
+                if (vm.compiler_error_msg) |m| self.hook_error = out_alloc.dupe(u8, m) catch null;
+            }
             return null;
         };
         // Drain any `compiler_remove("...")` requests into the cvm (the `Vm` is

@@ -295,6 +295,10 @@ pub const Vm = struct {
     /// diagnostic to report when the run halts. Points into `concat_strings` or a
     /// module constant, so it lives as long as the VM.
     compiler_error_msg: ?[]const u8 = null,
+    /// Why `compiler_error_msg` is set: a `compiler_error("...")` the hook itself
+    /// raised (`.user_error`, printed verbatim), or a construct the VM cannot run
+    /// (`.unsupported`, the compiler's limitation, not the hook's diagnosis).
+    halt_kind: HaltKind = .none,
     /// Set when the run stopped at something only a running program can do: a host call
     /// this run may not make, a write to a global, a function the VM could not compile. The
     /// code is not wrong for that, so the comptime test lane skips such a test instead of
@@ -304,7 +308,8 @@ pub const Vm = struct {
     /// (a pointer into the static zone) of each one that has been read. Built on first read, so a
     /// run pays only for the tables it touches, and shared by every call in the run.
     statics: []?Value = &.{},
-
+    pub const HaltKind = enum { none, user_error, unsupported };
+    
     pub fn init(allocator: std.mem.Allocator) Vm {
         return .{ .allocator = allocator, .zone_stack = zones.ZoneStack.init(allocator) };
     }
@@ -698,6 +703,7 @@ pub const Vm = struct {
         if (err == error.ReadOnly) {
             self.needs_runtime = true;
             self.compiler_error_msg = global_write_message;
+            self.halt_kind = .unsupported;
             return error.Trap;
         }
         return err;
@@ -1163,6 +1169,7 @@ pub const Vm = struct {
                         .string => |s| s,
                         else => "compiler hook requested a halt",
                     };
+                    self.halt_kind = .user_error;
                     return error.Trap;
                 },
                 .record_remove => {
@@ -1274,10 +1281,12 @@ pub const Vm = struct {
                     if (inst.imm == instructions.unrunnable_trap) {
                         self.needs_runtime = true;
                         self.setErrorMsg("the comptime VM cannot run `{s}`", .{frame.func.name}, "the comptime VM cannot run a function this code calls");
+                        self.halt_kind = .unsupported;
                     }
                     if (inst.imm == instructions.global_write_trap) {
                         self.needs_runtime = true;
                         self.compiler_error_msg = global_write_message;
+                        self.halt_kind = .unsupported;
                     }
                     return error.Trap;
                 },
