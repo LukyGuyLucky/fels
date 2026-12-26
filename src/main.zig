@@ -379,11 +379,14 @@ pub fn main(init: std.process.Init) u8 {
     }
 
     const cwd = std.Io.Dir.cwd();
-    const source = cwd.readFileAlloc(io, src_path, allocator, .unlimited) catch |err| {
+    const raw = cwd.readFileAlloc(io, src_path, allocator, .unlimited) catch |err| {
         std.debug.print("fels: cannot read '{s}': {s}\n", .{ src_path, @errorName(err) });
         return 1;
     };
-    defer allocator.free(source);
+    defer allocator.free(raw);
+    // A UTF-8 BOM is not part of the source: dropping it here keeps every span's column
+    // counting from the first real character. `source` points into `raw`, which owns the bytes.
+    const source = if (std.mem.startsWith(u8, raw, "\xEF\xBB\xBF")) raw[3..] else raw;
 
     if (std.mem.eql(u8, cmd, "check")) return cmdCheck(allocator, io, src_path, source);
     if (std.mem.eql(u8, cmd, "ir")) return cmdIr(allocator, io, src_path, source, &opts);

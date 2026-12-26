@@ -89,7 +89,8 @@ pub const SymbolTable = struct {
         // Compiler-generated `<runtime>` code (the heap/reflection preludes, the
         // generated `__fld_<S>` field navigators) sees every top-level symbol: it's
         // trusted and is generated *for* the user's types, which live in other files.
-        const from_runtime = std.mem.eql(u8, file_name, "<runtime>");
+        const from_runtime = std.mem.eql(u8, file_name, "<runtime>") or
+            std.mem.eql(u8, file_name, ast.generated_file_name);
         // A user file's own declarations and imports shadow a same-named runtime
         // symbol (a `CloseHandle` binding of its own); only then does the runtime's
         // bare-named global apply.
@@ -101,7 +102,8 @@ pub const SymbolTable = struct {
         if (self.resolve(self.root_scope, name)) |id| {
             // Found by its bare name in the root scope (i.e. not collision-mangled).
             const symbol_value = self.symbol(id);
-            if (from_runtime or std.mem.eql(u8, symbol_value.file_name, "<runtime>")) return id;
+            if (from_runtime or std.mem.eql(u8, symbol_value.file_name, "<runtime>") or
+                std.mem.eql(u8, symbol_value.file_name, ast.generated_file_name)) return id;
             const visible = self.visible_names.get(file_name) orelse return null;
             return visible.get(name);
         }
@@ -4788,11 +4790,21 @@ const Checker = struct {
                 };
                 for (inits) |fi| {
                     const value_ty = try self.inferExpr(fi.value);
-                    // A name that is no field is reported when the literal is lowered.
-                    if (fields) |fs| for (fs) |field| if (std.mem.eql(u8, field.name, fi.name)) {
-                        try self.requireFieldValue(fi.value, value_ty, struct_id.?, field);
-                        break;
-                    };
+                    if (fields) |fs| {
+                        var known = false;
+                        for (fs) |field| if (std.mem.eql(u8, field.name, fi.name)) {
+                            known = true;
+                            try self.requireFieldValue(fi.value, value_ty, struct_id.?, field);
+                            break;
+                        };
+                        // A name that is no field of the struct or union stops here, where
+                        // `fels check` sees it, rather than waiting for lowering to report it.
+                        if (!known) {
+                            const kind = if (self.isUnion(struct_id.?)) "union" else "struct";
+                            self.emitError(fi.span, "no field `{s}` in {s} `{s}`", .{ fi.name, kind, self.formatTy(.{ .named = struct_id.? }) });
+                            return error.SemanticFailed;
+                        }
+                    }
                 }
                 break :blk .unknown;
             },

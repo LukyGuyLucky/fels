@@ -487,16 +487,19 @@ fn loadFile(ctx: *LoadCtx, path: []const u8, is_root: bool, is_std: bool) anyerr
         }
         an.files.items[an.files.items.len - 1].parsed = ok;
     } else {
-        const source = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, allocator, .unlimited) catch |err| {
+        const raw = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, allocator, .unlimited) catch |err| {
             std.debug.print("{s}: error: cannot read imported module: {s}\n", .{ path, @errorName(err) });
             // A missing `std/...` module almost always means the compiler can't find
-            // its standard library — point the user at the relocation knobs.
+            // its standard library ??point the user at the relocation knobs.
             if (std.mem.indexOf(u8, path, "std") != null) {
                 std.debug.print("  hint: the fels standard library wasn't found at this path. " ++
                     "Set FELS_HOME to your fels install dir, or pass --std-path <dir-containing-std>.\n", .{});
             }
             return err;
         };
+        // A UTF-8 BOM is not part of the source: dropping it here keeps every span's column
+        // counting from the first real character. `source` points into `raw`.
+        const source = if (std.mem.startsWith(u8, raw, "\xEF\xBB\xBF")) raw[3..] else raw;
         if (is_root) ctx.root_source.* = source;
         diag_mod.rememberSource(path, source);
         const parsed = try parser.parseSourceFrom(allocator, path, source, ctx.next_id.*);
@@ -1175,10 +1178,27 @@ fn applyHookOutput(
 ) CompileError!ast.Module {
     // Generated decls share the user's file_name so they live in the same module
     // scope; ids start high to avoid colliding with user nodes.
-    const gen_items: []const ast.Item = if (hook_out.source) |gsrc|
-        (parser.parseSourceFrom(allocator, file, gsrc, 600_000) catch return error.ParseFailed).module.items
-    else
-        &.{};
+    const gen_items: []const ast.Item = if (hook_out.source) |gsrc| blk: {
+        // The generated text gets its own source name so a parse error points at
+        // the text, not at a byte offset in the user's file.
+        diag_mod.rememberSource(ast.generated_file_name, gsrc);
+        const parsed = parser.parseSourceFrom(
+            allocator,
+            ast.generated_file_name,
+            gsrc,
+            600_000,
+        ) catch {
+            std.debug.print(
+                "{s}: error: the code a `#compiler` hook generated does not parse\n" ++
+                    "  = the generated text:\n",
+                .{file},
+            );
+            var it = std.mem.splitScalar(u8, gsrc, '\n');
+            while (it.next()) |line| std.debug.print("    {s}\n", .{line});
+            return error.SemanticFailed;
+        };
+        break :blk parsed.module.items;
+    } else &.{};
 
     if (gen_items.len == 0 and hook_out.removed.len == 0) return base;
 

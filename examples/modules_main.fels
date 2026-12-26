@@ -1,18 +1,18 @@
 #import std.io;
 
-#extern("raylib", "InitWindow")
-InitWindow :: fn(width: i32, height: i32, title: *const u8);
+#extern("raylibdll", "InitWindow")
+InitWindow :: fn(width: i32, height: i32, title: [*]const u8);
 
-#extern("raylib", "WindowShouldClose")
+#extern("raylibdll", "WindowShouldClose")
 WindowShouldClose :: fn() -> bool;
 
-#extern("raylib", "BeginDrawing")
+#extern("raylibdll", "BeginDrawing")
 BeginDrawing :: fn();
 
-#extern("raylib", "EndDrawing")
+#extern("raylibdll", "EndDrawing")
 EndDrawing :: fn();
 
-#extern("raylib", "CloseWindow")
+#extern("raylibdll", "CloseWindow")
 CloseWindow :: fn();
 
 main :: fn() -> i16 {

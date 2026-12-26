@@ -1,5 +1,12 @@
+#import std.io.{println};
 #import math.{add, multiply};
 
 run :: fn() -> i32 {
     return multiply(add(3, 4), 2);
+}
+
+main::fn()->i32{
+	println("multiply(add(3,4),2)={multiply(add(3,4),2)}");
+	
+	return 0;
 }

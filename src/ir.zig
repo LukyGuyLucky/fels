@@ -2304,6 +2304,8 @@ const FunctionLowerer = struct {
     module: ast.Module = .empty(""),
     /// VM-backed comptime evaluator for `#run`, or null to use the tree-walker.
     cvm: ?*ComptimeVm = null,
+    /// Where a lowering mistake goes. Null while lowering: it is printed. A checker collects them.
+    sink: ?*std.ArrayList(Diagnostic) = null,
     /// Source name → its currently-active unique IR name, populated only when a
     /// name is re-declared with an incompatible type in a sibling/enclosing scope
     /// (e.g. two match arms each binding `i`). The backend keys locals by name with
@@ -3417,7 +3419,19 @@ const FunctionLowerer = struct {
         // A union's fields overlap: it is no struct to a reader that walks them all.
         return self.mkVariant("TypeInfo", if (self.isUnionType(.{ .struct_type = name })) "union_" else "struct_", payload);
     }
-
+    
+   /// Report a mistake at `span`: into `sink` when a checker collects them, else printed.
+    /// Returns `error.LoweringFailed`, so a call site reads `return self.failAt(...)`.
+    fn failAt(self: *FunctionLowerer, span: Span, comptime fmt: []const u8, args: anytype) LowerError {
+        const msg = std.fmt.allocPrint(self.allocator, fmt, args) catch "invalid expression";
+        if (self.sink) |sink| {
+            sink.append(self.allocator, Diagnostic.err(msg, span, self.file_name)) catch return error.OutOfMemory;
+        } else {
+            diag_mod.printErrorAt(msg, self.file_name, self.source, span);
+        }
+        return error.LoweringFailed;
+    }
+    
     /// The `TypeInfo` of an error type (a set without payloads, or any error): an enum of its
     /// errors, each variant's `value` the error's number (an error is an `i32`, numbered over the
     /// whole program by `ErrorCodes`). A set lists its own errors; `error` lists every one. A
@@ -4104,8 +4118,7 @@ const FunctionLowerer = struct {
                         if (try self.lowerEnumEq(try self.lowerExpr(binary.left.*), try self.lowerExpr(binary.right.*), ename)) |eqv| {
                             break :blk if (binary.op == .not_equal) try self.emit(.bool, .{ .unary = .{ .op = .not, .value = eqv } }) else eqv;
                         }
-                        diag_mod.printErrorAt("`==` on enum values with non-scalar payloads isn't supported — use `match`", self.file_name, self.source, expr.span);
-                        return error.LoweringFailed;
+                        return self.failAt(expr.span, "`==` on enum values with non-scalar payloads isn't supported � use `match`", .{});
                     }
                     // `a == b` / `a != b` on an aggregate (struct, array, or
                     // non-byte slice) compares element/field-wise — the backend
@@ -4511,8 +4524,7 @@ const FunctionLowerer = struct {
                     var ty = try self.lowerTypeArg(first);
                     if (ty == .struct_type) ty = layoutQueryNamedType(self.allocator, self.types, self.symbols, self.file_name, ty.struct_type);
                     const padded = typeHasPadding(self.allocator, self.types, self.symbols, ty, 0) orelse {
-                        diag_mod.printErrorAt("cannot tell whether this type has padding: its layout is not known at compile time", self.file_name, self.source, expr.span);
-                        return error.LoweringFailed;
+                        return self.failAt(expr.span, "cannot tell whether this type has padding: its layout is not known at compile time", .{});
                     };
                     break :blk Value{ .imm = .{ .bool = padded } };
                 }
@@ -5114,8 +5126,7 @@ const FunctionLowerer = struct {
             for (set.variants) |v| if (std.mem.eql(u8, v.name, name)) {
                 return try self.emit(expected_ty, .{ .variant_lit = .{ .type_name = set.link_name, .variant = name, .payload = null } });
             };
-            diag_mod.printErrorAt("this error set has no such variant", self.file_name, self.source, expr.span);
-            return error.LoweringFailed;
+            return self.failAt(expr.span, "this error set has no such variant", .{});
         }
         const id = self.symbols.resolve(self.symbols.root_scope, expected_ty.struct_type) orelse return null;
         const layout = self.types.layouts.get(id) orelse return null;
@@ -5130,8 +5141,7 @@ const FunctionLowerer = struct {
                 .payload = null,
             } });
         };
-        diag_mod.printErrorAt("this enum has no such variant", self.file_name, self.source, expr.span);
-        return error.LoweringFailed;
+        return self.failAt(expr.span, "this enum has no such variant", .{});
     }
 
     /// Sema gives an integer literal the type it is used as (`settleIntLit`), but it never
@@ -5269,16 +5279,13 @@ const FunctionLowerer = struct {
     /// then build the aggregate exactly like a positional literal.
     fn lowerStructLiteral(self: *FunctionLowerer, inits: []const ast.FieldInit, struct_ty: IrType, span: Span) LowerError!Value {
         const fields = self.structFields(struct_ty) orelse {
-            diag_mod.printErrorAt("a `.{ .field = … }` struct literal needs a known struct type here", self.file_name, self.source, span);
-            return error.LoweringFailed;
+            return self.failAt(span, "a `.{{ .field = � }}` struct literal needs a known struct type here", .{});
         };
         if (self.isUnionType(struct_ty)) {
             if (inits.len == 0) return self.lowerUnionLiteral(struct_ty, null, null);
             for (fields, 0..) |f, i| if (std.mem.eql(u8, f.name, inits[0].name))
                 return self.lowerUnionLiteral(struct_ty, i, inits[0].value);
-            const msg = std.fmt.allocPrint(self.allocator, "no field `{s}` in union `{s}`", .{ inits[0].name, struct_ty.struct_type }) catch "unknown field in union literal";
-            diag_mod.printErrorAt(msg, self.file_name, self.source, inits[0].span);
-            return error.LoweringFailed;
+            return self.failAt(inits[0].span, "no field `{s}` in union `{s}`", .{ inits[0].name, struct_ty.struct_type });
         }
         // Reject names that aren't fields of the struct.
         for (inits) |fi| {
@@ -5288,9 +5295,7 @@ const FunctionLowerer = struct {
                 break;
             };
             if (!known) {
-                const msg = std.fmt.allocPrint(self.allocator, "no field `{s}` in struct `{s}`", .{ fi.name, struct_ty.struct_type }) catch "unknown field in struct literal";
-                diag_mod.printErrorAt(msg, self.file_name, self.source, fi.span);
-                return error.LoweringFailed;
+                return self.failAt(fi.span, "no field `{s}` in struct `{s}`", .{ fi.name, struct_ty.struct_type });
             }
         }
         var args = std.ArrayList(Value).empty;
@@ -5303,9 +5308,7 @@ const FunctionLowerer = struct {
                 break;
             };
             const value = provided orelse field.default orelse {
-                const msg = std.fmt.allocPrint(self.allocator, "missing field `{s}` in struct literal (it has no default value)", .{field.name}) catch "missing field in struct literal";
-                diag_mod.printErrorAt(msg, self.file_name, self.source, span);
-                return error.LoweringFailed;
+                return self.failAt(span, "missing field `{s}` in struct literal (it has no default value)", .{field.name});
             };
             if (fty == .fn_ptr and fty.fn_ptr.thin)
                 try args.append(self.allocator, try self.lowerRawFnArg(value))
@@ -5793,8 +5796,7 @@ const FunctionLowerer = struct {
                     if (std.mem.eql(u8, v.name, name)) break true;
                 } else false;
                 if (!known) {
-                    diag_mod.printErrorAt("this error set has no such variant", self.file_name, self.source, op.variant.span);
-                    return error.LoweringFailed;
+                    return self.failAt(op.variant.span, "this error set has no such variant", .{});
                 }
                 const value = try self.lowerExpr(op.other);
                 self.last_error_compare = .{
@@ -5813,8 +5815,7 @@ const FunctionLowerer = struct {
                     if (std.mem.eql(u8, v.name, name)) break true;
                 } else false;
                 if (!known) {
-                    diag_mod.printErrorAt("this error set has no such variant", self.file_name, self.source, op.variant.span);
-                    return error.LoweringFailed;
+                    return self.failAt(op.variant.span, "this error set has no such variant", .{});
                 }
             }
             const value = try self.lowerExpr(op.other);
@@ -6411,8 +6412,7 @@ const FunctionLowerer = struct {
     fn lowerLayoutQuery(self: *FunctionLowerer, name: []const u8, call: ast.CallExpr, expr: ast.Expr) LowerError!Value {
         const is_offset = std.mem.eql(u8, name, "offset_of");
         if (call.args.len != (if (is_offset) @as(usize, 2) else 1)) {
-            diag_mod.printErrorAt("wrong number of arguments to a layout query", self.file_name, self.source, expr.span);
-            return error.LoweringFailed;
+            return self.failAt(expr.span, "wrong number of arguments to a layout query", .{});
         }
         const first = switch (call.args[0]) {
             .positional => |e| e,
@@ -6423,9 +6423,7 @@ const FunctionLowerer = struct {
         const source = SemaLayoutSource{ .allocator = self.allocator, .types = self.types, .symbols = self.symbols };
         if (!is_offset) {
             const l = layout_mod.ofWith(ty, source) orelse {
-                const msg = std.fmt.allocPrint(self.allocator, "cannot determine the alignment of this type ({s}): its layout is not known at compile time", .{@tagName(ty)}) catch "cannot determine the alignment of this type";
-                diag_mod.printErrorAt(msg, self.file_name, self.source, expr.span);
-                return error.LoweringFailed;
+                return self.failAt(expr.span, "cannot determine the alignment of this type ({s}): its layout is not known at compile time", .{@tagName(ty)});
             };
             return .{ .imm = .{ .uint = l.alignment } };
         }
@@ -6436,21 +6434,17 @@ const FunctionLowerer = struct {
         const field = switch (field_expr.kind) {
             .string => |text| trimQuotes(text),
             else => {
-                diag_mod.printErrorAt("the field of `core::offset_of` must be a string literal", self.file_name, self.source, field_expr.span);
-                return error.LoweringFailed;
+                return self.failAt(field_expr.span, "the field of `core::offset_of` must be a string literal", .{});
             },
         };
         const def = switch (ty) {
             .struct_type => |struct_name| source.structDef(struct_name),
             else => null,
         } orelse {
-            diag_mod.printErrorAt("`core::offset_of` needs a struct type whose layout is known at compile time", self.file_name, self.source, expr.span);
-            return error.LoweringFailed;
+            return self.failAt(expr.span, "`core::offset_of` needs a struct type whose layout is known at compile time", .{});
         };
         const offset = layout_mod.offsetOfWith(def, field, source) orelse {
-            const msg = std.fmt.allocPrint(self.allocator, "no field `{s}` in struct `{s}`, or the layout of a field before it is not known at compile time", .{ field, def.name }) catch "no such field";
-            diag_mod.printErrorAt(msg, self.file_name, self.source, field_expr.span);
-            return error.LoweringFailed;
+            return self.failAt(field_expr.span, "no field `{s}` in struct `{s}`, or the layout of a field before it is not known at compile time", .{ field, def.name });
         };
         return .{ .imm = .{ .uint = offset } };
     }
@@ -6541,14 +6535,8 @@ const FunctionLowerer = struct {
     /// an environment, so it is rejected.
     fn lowerRawFnArg(self: *FunctionLowerer, value: ast.Expr) LowerError!Value {
         if (self.namedFunction(value)) |link| return Value{ .global = link };
-        diag_mod.printErrorAt(
-            "a C callback argument must be a plain top-level function — a lambda or " ++
-                "captured closure carries an environment that C cannot call",
-            self.file_name,
-            self.source,
-            value.span,
-        );
-        return error.LoweringFailed;
+        return self.failAt(value.span, "a C callback argument must be a plain top-level function � a lambda or " ++
+            "captured closure carries an environment that C cannot call", .{});
     }
 
     /// The link name of the top-level function `value` names (not a lambda); null for anything
@@ -9724,8 +9712,7 @@ const StaticInit = struct {
             .failed => blk: {
                 // A comptime `@panic("…")` recorded its message — show it verbatim.
                 if (c.hook_error) |msg| {
-                    diag_mod.printErrorAt(msg, self.file, self.source, expr.span);
-                    break :blk error.LoweringFailed;
+                    break :blk self.fail(expr.span, "{s}", .{msg});
                 }
                 break :blk self.fail(expr.span, "{s}", .{run_failed_message});
             },

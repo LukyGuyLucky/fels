@@ -149,10 +149,11 @@ fn fileExists(io: std.Io, path: []const u8) bool {
 
 /// The module of one file, or null when it does not parse (the parser says why).
 fn documentFile(a: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8) !?Module {
-    const source = std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch {
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .unlimited) catch {
         std.debug.print("fels doc: cannot read {s}\n", .{path});
         return error.ReadFailed;
     };
+    const source = if (std.mem.startsWith(u8, raw, "\xEF\xBB\xBF")) raw[3..] else raw;
     const module = parser.parseSource(a, path, source) catch {
         std.debug.print("fels doc: {s} does not parse, left out\n", .{path});
         return null;
