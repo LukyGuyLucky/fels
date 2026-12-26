@@ -2305,7 +2305,6 @@ const FunctionLowerer = struct {
     /// VM-backed comptime evaluator for `#run`, or null to use the tree-walker.
     cvm: ?*ComptimeVm = null,
     /// Where a lowering mistake goes. Null while lowering: it is printed. A checker collects them.
-    sink: ?*std.ArrayList(Diagnostic) = null,
     /// Source name → its currently-active unique IR name, populated only when a
     /// name is re-declared with an incompatible type in a sibling/enclosing scope
     /// (e.g. two match arms each binding `i`). The backend keys locals by name with
@@ -3420,15 +3419,12 @@ const FunctionLowerer = struct {
         return self.mkVariant("TypeInfo", if (self.isUnionType(.{ .struct_type = name })) "union_" else "struct_", payload);
     }
     
-   /// Report a mistake at `span`: into `sink` when a checker collects them, else printed.
+   /// Report a mistake at `span` and fail the lowering. The single choke point for
+    /// ir-layer diagnostics: give it a sink and every call site follows.
     /// Returns `error.LoweringFailed`, so a call site reads `return self.failAt(...)`.
     fn failAt(self: *FunctionLowerer, span: Span, comptime fmt: []const u8, args: anytype) LowerError {
         const msg = std.fmt.allocPrint(self.allocator, fmt, args) catch "invalid expression";
-        if (self.sink) |sink| {
-            sink.append(self.allocator, Diagnostic.err(msg, span, self.file_name)) catch return error.OutOfMemory;
-        } else {
-            diag_mod.printErrorAt(msg, self.file_name, self.source, span);
-        }
+        diag_mod.printErrorAt(msg, self.file_name, self.source, span);
         return error.LoweringFailed;
     }
     
